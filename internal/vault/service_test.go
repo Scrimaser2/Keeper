@@ -414,6 +414,43 @@ func TestPVLT0003CompactionDropsDeletedPayload(t *testing.T) {
 	}
 }
 
+func TestPVLT0003DeleteRetainsPayloadUntilCompaction(t *testing.T) {
+	collection, _ := createTestVault(t, bytes.Repeat([]byte("append-only-reclaim-check\x00"), 64<<10))
+	initial, err := os.Stat(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := (Service{}).Delete(collection, testPassword, "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := os.Stat(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted.Size() <= initial.Size() {
+		t.Fatalf("logical deletion unexpectedly reclaimed the append-only payload: initial=%d after-delete=%d", initial.Size(), deleted.Size())
+	}
+	if err := (Service{}).Compact(collection, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := os.Stat(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("container bytes: initial=%d after-delete=%d after-compaction=%d", initial.Size(), deleted.Size(), compacted.Size())
+	if compacted.Size() >= deleted.Size() {
+		t.Fatalf("compaction did not reclaim deleted payload bytes: after-delete=%d after-compaction=%d", deleted.Size(), compacted.Size())
+	}
+	session, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if got := len(session.Items()); got != 0 {
+		t.Fatalf("expected an empty collection after compaction, got %d items", got)
+	}
+}
+
 func TestPVLT0002UpgradesOnFirstMutation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "old.vault")
 	data := []byte("old data")

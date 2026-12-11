@@ -1,0 +1,33 @@
+{
+  "goal": "Keeper storage hardening and automatic compaction",
+  "status": "in_progress",
+  "audit_date": "2026-12-11",
+  "repository": "Scrimaser2/Keeper",
+  "base_ref": "origin/main",
+  "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
+  "branch": "codex/storage-hardening-automatic-compaction",
+  "reports": [
+    "architecture-audit.md",
+    "threat-model.md",
+    "compaction-design.md",
+    "storage-accounting.md",
+    "crash-consistency.md",
+    "benchmark-baseline.md",
+    "benchmark-results.md",
+    "ui-verification.md",
+    "acceptance-matrix.md",
+    "final-report.md"
+  ],
+  "adr": ["adr/0001-preserve-pvlt0003-append-log.md"],
+  "evidence": {
+    "go_test_all": "PASS",
+    "go_test_race_all": "PASS",
+    "go_vet_all": "PASS",
+    "make_bench": "PASS_LIMITED_MICROBENCHMARK",
+    "go_fuzz": "NOT_RUN",
+    "app_build": "NOT_RUN",
+    "ui_runtime": "NOT_RUN",
+    "fault_injection": "NOT_RUN",
+    "post_change_benchmarks": "NOT_RUN"
+  }
+}
