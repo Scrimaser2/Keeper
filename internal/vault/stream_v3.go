@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -340,6 +341,19 @@ func readStreamV3IndexFile(file *os.File, password string) ([]byte, cipher.AEAD,
 }
 
 func findLatestStreamV3Commit(file *os.File, fileSize int64, header []byte, aead cipher.AEAD, headerSize int64) (streamV3Commit, []Entry, []Tag, error) {
+	// The normal case is a complete commit at EOF. Probe both supported footer
+	// sizes directly so opening a large container does not have to search its
+	// encrypted payload for a footer marker. Keep the backwards scan below as
+	// recovery for interrupted appends and malformed tails.
+	for _, footerOffset := range []int64{fileSize - streamV3CommitRecordSize, fileSize - streamV3FooterSize} {
+		if footerOffset < headerSize {
+			continue
+		}
+		commit, entries, tags, ok := readStreamV3CommitAt(file, fileSize, footerOffset, header, aead, headerSize)
+		if ok && commit.FooterOffset+commit.FooterSize == fileSize {
+			return commit, entries, tags, nil
+		}
+	}
 	var invalidCompleteCommit bool
 	const scanChunk = 64 << 10
 	for end := fileSize; end > headerSize; {
@@ -442,6 +456,16 @@ func readStreamV3CommitAt(file *os.File, fileSize, footerOffset int64, header []
 }
 
 func readStreamV3CommitAtDepth(file *os.File, fileSize, footerOffset int64, header []byte, aead cipher.AEAD, headerSize int64, depth int) (streamV3Commit, []Entry, []Tag, bool) {
+	return readStreamV3CommitWithManifestAtDepth(file, fileSize, footerOffset, header, aead, headerSize, depth, nil)
+}
+
+func readStreamV3CommitWithManifestAt(file *os.File, fileSize, footerOffset int64, header []byte, aead cipher.AEAD, headerSize int64) (streamV3Commit, []Entry, []Tag, streamV3Manifest, bool) {
+	var manifest streamV3Manifest
+	commit, entries, tags, ok := readStreamV3CommitWithManifestAtDepth(file, fileSize, footerOffset, header, aead, headerSize, 0, &manifest)
+	return commit, entries, tags, manifest, ok
+}
+
+func readStreamV3CommitWithManifestAtDepth(file *os.File, fileSize, footerOffset int64, header []byte, aead cipher.AEAD, headerSize int64, depth int, manifestOutput *streamV3Manifest) (streamV3Commit, []Entry, []Tag, bool) {
 	var commit streamV3Commit
 	if depth > streamV3CheckpointInterval {
 		return commit, nil, nil, false
@@ -575,6 +599,9 @@ func readStreamV3CommitAtDepth(file *os.File, fileSize, footerOffset int64, head
 		}
 	default:
 		return streamV3Commit{}, nil, nil, false
+	}
+	if manifestOutput != nil {
+		*manifestOutput = manifest
 	}
 	return commit, entries, tags, true
 }
@@ -943,45 +970,145 @@ func rotateStreamV3DataKey(path, password string) error {
 }
 
 func compactStreamV3(path, password string) error {
-	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	return compactStreamV3WithOptions(path, password, 0, CompactionOptions{})
+}
+
+func compactStreamV3WithOptions(path, password string, expectedSize int64, options CompactionOptions) error {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	directory := filepath.Dir(path)
+	source, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	header, aead, entries, tags, _, err := readStreamV3IndexFile(file, password)
+	defer source.Close()
+	sourceInfo, err := source.Stat()
 	if err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-v3-compact-*")
+	var magic [8]byte
+	if _, err := source.ReadAt(magic[:], 0); err != nil {
+		return err
+	}
+	var header []byte
+	var aead cipher.AEAD
+	var entries []Entry
+	var tags []Tag
+	switch string(magic[:]) {
+	case streamV3Magic:
+		header, aead, entries, tags, _, err = readStreamV3IndexFile(source, password)
+	case streamMagic:
+		header, aead, entries, tags, err = readStreamIndexFile(source, password)
+	default:
+		return errors.New("compaction requires a PVLT0002 or PVLT0003 collection")
+	}
+	if err != nil {
+		return err
+	}
+	outputHeader, outputAEAD := header, aead
+	if string(magic[:]) == streamMagic || !isWrappedStreamV3Header(header) {
+		var dek []byte
+		if string(magic[:]) == streamMagic {
+			rounds := int(binary.BigEndian.Uint64(header[8+saltSize : streamHeaderSize]))
+			dek = deriveKey([]byte(password), header[8:8+saltSize], rounds)
+		} else {
+			dek, err = legacyStreamV3DEK(header, password)
+			if err != nil {
+				return err
+			}
+		}
+		outputHeader, outputAEAD, err = newStreamV3HeaderWithDEK(password, dek)
+		if err != nil {
+			return err
+		}
+	}
+	outputSize, err := estimateCompactedStreamV3Size(int64(len(outputHeader)), outputAEAD, entries, tags)
+	if err != nil {
+		return err
+	}
+	if expectedSize != 0 && expectedSize != outputSize {
+		return fmt.Errorf("compaction size estimate changed: expected %d bytes, computed %d bytes", expectedSize, outputSize)
+	}
+	expectedSize = outputSize
+	var encryptedTotal, plaintextTotal int64
+	for _, entry := range entries {
+		var ok bool
+		encryptedTotal, ok = addUsageBytes(encryptedTotal, encodedRecordSize(entry.Size))
+		if !ok {
+			return errors.New("compaction byte count overflows")
+		}
+		plaintextTotal, ok = addUsageBytes(plaintextTotal, entry.Size)
+		if !ok {
+			return errors.New("compaction plaintext count overflows")
+		}
+	}
+	notifyCompactionProgress(options, CompactionStagePreparing, 0, encryptedTotal, true)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(directory, ".vault-v3-compact-*")
 	if err != nil {
 		return err
 	}
 	tempPath := temp.Name()
 	defer os.Remove(tempPath)
-	if _, err := temp.Write(header); err != nil {
+	if _, err := temp.Write(outputHeader); err != nil {
 		_ = temp.Close()
 		return err
 	}
 	ordered := append([]Entry(nil), entries...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Offset < ordered[j].Offset })
 	updated := make(map[string]Entry, len(entries))
+	var copiedBytes int64
+	lastCopyReport := int64(0)
+	lastSpaceCheck := int64(0)
+	copyStart := int64(len(outputHeader))
+	checkRemainingSpace := func(processed int64) error {
+		remaining := expectedSize - copyStart - processed + compactionFreeSpaceReserve
+		if remaining < 0 {
+			return errors.New("compaction wrote beyond its estimated candidate size")
+		}
+		return checkCompactionFreeSpace(directory, remaining)
+	}
+	notifyCompactionProgress(options, CompactionStageCopying, 0, encryptedTotal, true)
 	for _, entry := range ordered {
-		if err := verifyEncryptedEntry(file, aead, entry); err != nil {
+		if err := ctx.Err(); err != nil {
 			_ = temp.Close()
-			return fmt.Errorf("verify item %q during compaction: %w", entry.Name, err)
+			return err
 		}
 		position, err := temp.Seek(0, io.SeekCurrent)
 		if err != nil {
 			_ = temp.Close()
 			return err
 		}
-		if _, err := file.Seek(entry.Offset, io.SeekStart); err != nil {
+		entryBytes := encodedRecordSize(entry.Size)
+		if err := checkRemainingSpace(copiedBytes); err != nil {
 			_ = temp.Close()
 			return err
 		}
-		if _, err := io.CopyN(temp, file, encodedRecordSize(entry.Size)); err != nil {
+		section := io.NewSectionReader(source, entry.Offset, entryBytes)
+		copyErr := copyEncryptedRecordWithContext(ctx, temp, section, entryBytes, func(written int64) error {
+			copiedBytes += written
+			if copiedBytes-lastSpaceCheck >= 16<<20 || copiedBytes == encryptedTotal {
+				lastSpaceCheck = copiedBytes
+				if err := checkRemainingSpace(copiedBytes); err != nil {
+					return err
+				}
+			}
+			if copiedBytes-lastCopyReport >= 4<<20 || copiedBytes == encryptedTotal {
+				lastCopyReport = copiedBytes
+				notifyCompactionProgress(options, CompactionStageCopying, copiedBytes, encryptedTotal, true)
+			}
+			return ctx.Err()
+		})
+		if copyErr != nil {
 			_ = temp.Close()
-			return err
+			return fmt.Errorf("copy item %q during compaction: %w", entry.Name, copyErr)
 		}
 		entry.Offset = position
 		updated[entry.Name] = entry
@@ -989,15 +1116,181 @@ func compactStreamV3(path, password string) error {
 	for i := range entries {
 		entries[i] = updated[entries[i].Name]
 	}
-	if err := appendStreamV3Contents(temp, header, aead, updated, entries, tags, nil, streamV3Commit{}); err != nil {
+	if err := ctx.Err(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	position, err := temp.Seek(0, io.SeekCurrent)
+	if err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := checkCompactionFreeSpace(directory, expectedSize-position+compactionFreeSpaceReserve); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := appendStreamV3Contents(temp, outputHeader, outputAEAD, updated, entries, tags, nil, streamV3Commit{}); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	candidateInfo, err := temp.Stat()
+	if err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if candidateInfo.Size() != expectedSize {
+		_ = temp.Close()
+		return fmt.Errorf("compaction candidate size mismatch: expected %d bytes, got %d", expectedSize, candidateInfo.Size())
+	}
+	candidateHeader, candidateAEAD, candidateEntries, candidateTags, _, err := readStreamV3IndexFile(temp, password)
+	if err != nil {
+		_ = temp.Close()
+		return fmt.Errorf("validate compacted candidate index: %w", err)
+	}
+	if string(candidateHeader) != string(outputHeader) || !reflect.DeepEqual(candidateEntries, entries) || !reflect.DeepEqual(candidateTags, tags) {
+		_ = temp.Close()
+		return errors.New("compacted candidate metadata differs from the source snapshot")
+	}
+	notifyCompactionProgress(options, CompactionStageVerifying, 0, plaintextTotal, true)
+	var verifiedBytes int64
+	lastVerifyReport := int64(0)
+	for _, entry := range candidateEntries {
+		if err := verifyEncryptedEntryWithContext(ctx, temp, candidateAEAD, entry, func(read int64) error {
+			verifiedBytes += read
+			if verifiedBytes-lastVerifyReport >= 4<<20 || verifiedBytes == plaintextTotal {
+				lastVerifyReport = verifiedBytes
+				notifyCompactionProgress(options, CompactionStageVerifying, verifiedBytes, plaintextTotal, true)
+			}
+			return ctx.Err()
+		}); err != nil {
+			_ = temp.Close()
+			return fmt.Errorf("verify item %q in compacted candidate: %w", entry.Name, err)
+		}
+	}
+	if err := ensureStorageSnapshotUnchanged(path, source, sourceInfo); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
 		_ = temp.Close()
 		return err
 	}
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	if err := file.Close(); err != nil {
+	if err := source.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	notifyCompactionProgress(options, CompactionStagePublishing, encryptedTotal, encryptedTotal, false)
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	if err := syncDirectory(path); err != nil {
+		return fmt.Errorf("container was replaced but its directory could not be synchronized: %w", err)
+	}
+	published, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("container was replaced but could not be reopened for validation: %w", err)
+	}
+	_, _, publishedEntries, publishedTags, _, validateErr := readStreamV3IndexFile(published, password)
+	closeErr := published.Close()
+	if validateErr != nil {
+		return fmt.Errorf("container was replaced but post-publication validation failed: %w", validateErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("container was replaced but validation handle close failed: %w", closeErr)
+	}
+	if !reflect.DeepEqual(publishedEntries, candidateEntries) || !reflect.DeepEqual(publishedTags, candidateTags) {
+		return errors.New("container was replaced but published metadata differs from the verified candidate")
+	}
+	notifyCompactionProgress(options, CompactionStageCompleted, encryptedTotal, encryptedTotal, false)
+	return nil
+}
+
+func notifyCompactionProgress(options CompactionOptions, stage string, processed, total int64, cancellable bool) {
+	if options.Progress != nil {
+		options.Progress(CompactionProgress{Stage: stage, ProcessedBytes: processed, TotalBytes: total, Cancellable: cancellable})
+	}
+}
+
+func checkCompactionFreeSpace(directory string, remaining int64) error {
+	if remaining < 0 {
+		return errors.New("invalid remaining compaction size")
+	}
+	available, known, err := availableDiskBytes(directory)
+	if err != nil {
+		return fmt.Errorf("cannot check free disk space during compaction: %w", err)
+	}
+	if !known {
+		return errors.New("free disk space is unavailable during compaction")
+	}
+	return requireFreeSpace(remaining, available)
+}
+
+func copyEncryptedRecordWithContext(ctx context.Context, destination io.Writer, source io.Reader, length int64, progress func(int64) error) error {
+	buffer := make([]byte, 256<<10)
+	defer clear(buffer)
+	for remaining := length; remaining > 0; {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		chunk := int64(len(buffer))
+		if remaining < chunk {
+			chunk = remaining
+		}
+		n, err := io.ReadFull(source, buffer[:chunk])
+		if err != nil {
+			return asUnexpectedEOF(err)
+		}
+		written, err := destination.Write(buffer[:n])
+		if err != nil {
+			return err
+		}
+		if written != n {
+			return io.ErrShortWrite
+		}
+		remaining -= int64(written)
+		if progress != nil {
+			if err := progress(int64(written)); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func verifyEncryptedEntryWithContext(ctx context.Context, file *os.File, aead cipher.AEAD, entry Entry, progress func(int64) error) error {
+	reader := &entryReader{
+		source:    io.NewSectionReader(file, entry.Offset, encodedRecordSize(entry.Size)),
+		aead:      aead,
+		entry:     entry,
+		remaining: entry.Size,
+	}
+	defer reader.Close()
+	buffer := make([]byte, 64<<10)
+	defer clear(buffer)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		n, err := reader.Read(buffer)
+		if n > 0 && progress != nil {
+			if progressErr := progress(int64(n)); progressErr != nil {
+				return progressErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
 }

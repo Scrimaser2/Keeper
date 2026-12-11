@@ -24,4 +24,4 @@ fuzz:
 	$(GO) test ./internal/vault -run '^$$' -fuzz '^FuzzDecryptedStreamManifest$$' -fuzztime=$(FUZZTIME)
 
 bench:
-	$(GO) test ./internal/vault -run '^$$' -bench '^BenchmarkStreamReadSampledHeap$$' -benchmem -benchtime=1x
+	$(GO) test ./internal/vault -run '^$$' -bench '^Benchmark(StreamReadSampledHeap|StreamV3IndexOpen8MiB|StorageUsage1000Files)$$' -benchmem -benchtime=1x

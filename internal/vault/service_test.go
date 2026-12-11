@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -414,6 +415,120 @@ func TestPVLT0003CompactionDropsDeletedPayload(t *testing.T) {
 	}
 }
 
+func TestCompactionCancellationAndByteProgress(t *testing.T) {
+	content := bytes.Repeat([]byte("compaction-progress-check\x00"), (6<<20)/26)
+	collection, _ := createTestVault(t, content)
+	original, err := os.ReadFile(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var cancelledAt CompactionProgress
+	err = (Service{}).CompactWithOptions(collection, testPassword, CompactionOptions{
+		Context: ctx,
+		Progress: func(progress CompactionProgress) {
+			if progress.Stage == CompactionStageCopying && progress.ProcessedBytes > 0 {
+				cancelledAt = progress
+				cancel()
+			}
+		},
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation before publication, got %v", err)
+	}
+	if cancelledAt.ProcessedBytes <= 0 || !cancelledAt.Cancellable {
+		t.Fatalf("cancellation progress did not report copied bytes: %+v", cancelledAt)
+	}
+	afterCancel, err := os.ReadFile(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(original, afterCancel) {
+		t.Fatal("cancellation changed the source container")
+	}
+	leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(collection), ".vault-v3-compact-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(leftovers) != 0 {
+		t.Fatalf("cancellation left temporary compaction files: %v", leftovers)
+	}
+
+	var stages []CompactionProgress
+	if err := (Service{}).CompactWithOptions(collection, testPassword, CompactionOptions{
+		Progress: func(progress CompactionProgress) { stages = append(stages, progress) },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var sawCopy, sawVerify, sawPublishing, sawCompleted bool
+	for _, progress := range stages {
+		switch progress.Stage {
+		case CompactionStageCopying:
+			sawCopy = sawCopy || (progress.ProcessedBytes > 0 && progress.TotalBytes > 0 && progress.ProcessedBytes <= progress.TotalBytes && progress.Cancellable)
+		case CompactionStageVerifying:
+			sawVerify = sawVerify || (progress.ProcessedBytes > 0 && progress.TotalBytes == int64(len(content)) && progress.Cancellable)
+		case CompactionStagePublishing:
+			sawPublishing = !progress.Cancellable
+		case CompactionStageCompleted:
+			sawCompleted = !progress.Cancellable
+		}
+	}
+	if !sawCopy || !sawVerify || !sawPublishing || !sawCompleted {
+		t.Fatalf("compaction progress did not cover byte-based cancellable and publication stages: %+v", stages)
+	}
+}
+
+func TestCompactionFreeSpacePreflight(t *testing.T) {
+	if err := requireFreeSpace(101, 100); !errors.Is(err, ErrInsufficientSpace) {
+		t.Fatalf("expected insufficient-space error, got %v", err)
+	}
+	if err := requireFreeSpace(100, 100); err != nil {
+		t.Fatalf("exactly sufficient free space was rejected: %v", err)
+	}
+}
+
+func TestCompactionPreservesExistingReadSession(t *testing.T) {
+	root := t.TempDir()
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Repeat([]byte("reader-snapshot-during-compaction\x00"), 2048)
+	if err := os.WriteFile(filepath.Join(source, "keep.bin"), want, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "remove.bin"), []byte("tombstone"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	collection := filepath.Join(destination, archiveName)
+	session, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	reader, err := session.Open("keep.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if err := (Service{}).Delete(collection, testPassword, "remove.bin"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Service{}).Compact(collection, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("existing read session lost its original snapshot during compaction")
+	}
+}
+
 func TestPVLT0003DeleteRetainsPayloadUntilCompaction(t *testing.T) {
 	collection, _ := createTestVault(t, bytes.Repeat([]byte("append-only-reclaim-check\x00"), 64<<10))
 	initial, err := os.Stat(collection)
@@ -448,6 +563,230 @@ func TestPVLT0003DeleteRetainsPayloadUntilCompaction(t *testing.T) {
 	defer session.Close()
 	if got := len(session.Items()); got != 0 {
 		t.Fatalf("expected an empty collection after compaction, got %d items", got)
+	}
+}
+
+func TestStorageUsageAccountsDeletedAndActiveRecords(t *testing.T) {
+	content := bytes.Repeat([]byte("accounting-check\x00"), 4096)
+	collection, _ := createTestVault(t, content)
+	service := Service{}
+	before, err := service.StorageUsage(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, before)
+	if !before.AccountingComplete || before.ActiveFileCount != 1 || before.ActivePlaintextBytes != int64(len(content)) {
+		t.Fatalf("unexpected active-file statistics: %+v", before)
+	}
+	if before.ActiveEncryptedBlockBytes != encodedRecordSize(int64(len(content))) || before.UnusedBlockBytes != 0 {
+		t.Fatalf("active block accounting is incorrect: %+v", before)
+	}
+	if before.EstimatedCompactedBytes != before.LogicalBytes {
+		t.Fatalf("compact single-checkpoint container estimate differs: estimated=%d actual=%d", before.EstimatedCompactedBytes, before.LogicalBytes)
+	}
+
+	if err := service.Delete(collection, testPassword, "file.bin"); err != nil {
+		t.Fatal(err)
+	}
+	deleted, err := service.StorageUsage(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, deleted)
+	if deleted.ActiveFileCount != 0 || deleted.ActivePlaintextBytes != 0 || deleted.ActiveEncryptedBlockBytes != 0 {
+		t.Fatalf("deleted data remains active in accounting: %+v", deleted)
+	}
+	if deleted.UnusedBlockBytes != encodedRecordSize(int64(len(content))) || deleted.HistoricalMetadataBytes == 0 {
+		t.Fatalf("deleted payload or historical index was not accounted: %+v", deleted)
+	}
+	if deleted.TransactionsAfterCheckpoint != 1 || deleted.ReclaimableBytes < deleted.UnusedBlockBytes {
+		t.Fatalf("delete accounting missed transaction/reclaimable bytes: %+v", deleted)
+	}
+
+	if err := service.Compact(collection, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := service.StorageUsage(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, compacted)
+	if compacted.LogicalBytes != deleted.EstimatedCompactedBytes || compacted.UnusedBlockBytes != 0 || compacted.HistoricalMetadataBytes != 0 || compacted.ReclaimableBytes != 0 {
+		t.Fatalf("post-compaction statistics do not match the candidate estimate: compacted=%+v before=%+v", compacted, deleted)
+	}
+}
+
+func TestStorageUsageReplacementAndDeduplication(t *testing.T) {
+	root := t.TempDir()
+	firstSource := filepath.Join(root, "first")
+	destination := filepath.Join(root, "container")
+	secondSource := filepath.Join(root, "second")
+	for _, directory := range []string{firstSource, secondSource} {
+		if err := os.Mkdir(directory, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	oldContent := bytes.Repeat([]byte("old-version"), 2048)
+	newContent := bytes.Repeat([]byte("new-version"), 1024)
+	if err := os.WriteFile(filepath.Join(firstSource, "file.bin"), oldContent, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: firstSource, Destination: destination, Key: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secondSource, "file.bin"), newContent, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: secondSource, Destination: destination, Key: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	duplicateSource := filepath.Join(root, "duplicates")
+	if err := os.Mkdir(duplicateSource, 0700); err != nil {
+		t.Fatal(err)
+	}
+	duplicateContent := bytes.Repeat([]byte("one-physical-copy"), 512)
+	for _, name := range []string{"duplicate-a.bin", "duplicate-b.bin"} {
+		if err := os.WriteFile(filepath.Join(duplicateSource, name), duplicateContent, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := (Service{}).Create(CreateOptions{Source: duplicateSource, Destination: destination, Key: testPassword})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.DuplicateFiles != 1 {
+		t.Fatalf("expected one duplicate input to be skipped, got %d", result.DuplicateFiles)
+	}
+	usage, err := (Service{}).StorageUsage(filepath.Join(destination, archiveName), testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, usage)
+	wantPlaintext := int64(len(newContent) + len(duplicateContent))
+	wantBlocks := encodedRecordSize(int64(len(newContent))) + encodedRecordSize(int64(len(duplicateContent)))
+	if usage.ActiveFileCount != 2 || usage.ActivePlaintextBytes != wantPlaintext || usage.ActiveEncryptedBlockBytes != wantBlocks {
+		t.Fatalf("replacement or duplicate accounting is incorrect: %+v", usage)
+	}
+	if usage.UnusedBlockBytes != encodedRecordSize(int64(len(oldContent))) {
+		t.Fatalf("replaced payload was not counted once as unused: got=%d want=%d", usage.UnusedBlockBytes, encodedRecordSize(int64(len(oldContent))))
+	}
+}
+
+func TestStorageUsageCountsMetadataAndUncommittedTail(t *testing.T) {
+	collection, _ := createTestVault(t, []byte("metadata-only transaction"))
+	if _, err := (Service{}).CreateTag(collection, testPassword, "blue"); err != nil {
+		t.Fatal(err)
+	}
+	tail := []byte("incomplete-usage-tail")
+	file, err := os.OpenFile(collection, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(tail); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := (Service{}).StorageUsage(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, usage)
+	if usage.TotalTransactions != 2 || usage.TransactionsAfterCheckpoint != 1 || usage.HistoricalMetadataBytes == 0 {
+		t.Fatalf("historical commit metadata was not counted: %+v", usage)
+	}
+	if usage.UncommittedTailBytes != int64(len(tail)) || usage.UnknownBytes != 0 || !usage.AccountingComplete {
+		t.Fatalf("uncommitted tail was not classified precisely: %+v", usage)
+	}
+}
+
+func TestStorageUsageDamagedContainerIsUnknown(t *testing.T) {
+	collection, _ := createTestVault(t, []byte("integrity boundary"))
+	info, err := os.Stat(collection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(collection, os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var last [1]byte
+	if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	last[0] ^= 0xff
+	if _, err := file.WriteAt(last[:], info.Size()-1); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := (Service{}).StorageUsage(collection, testPassword)
+	if err == nil {
+		t.Fatal("expected damaged container to fail storage accounting")
+	}
+	if usage.AccountingComplete || usage.UnknownBytes != info.Size() || usage.ReclaimableBytes != 0 {
+		t.Fatalf("damaged container was given fabricated accounting: %+v", usage)
+	}
+	assertStorageUsagePartition(t, usage)
+}
+
+func TestStorageUsagePVLT0002Compatibility(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-stream.vault")
+	content := bytes.Repeat([]byte("pvlt0002-compatible"), 1024)
+	header, aead, err := newStreamCipher(testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := Entry{Name: "legacy.bin", Size: int64(len(content)), Hash: hashString(content)}
+	if err := writeInitialStream(path, header, aead, []Entry{entry}, nil, map[string]io.Reader{entry.Name: bytes.NewReader(content)}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := (Service{}).StorageUsage(path, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, usage)
+	if !usage.AccountingComplete || usage.ActiveFileCount != 1 || usage.ActivePlaintextBytes != int64(len(content)) || usage.ReclaimableBytes != 0 {
+		t.Fatalf("PVLT0002 usage was not reported compatibly: %+v", usage)
+	}
+	if err := (Service{}).Compact(path, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	compacted, err := (Service{}).StorageUsage(path, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compacted.LogicalBytes != usage.EstimatedCompactedBytes {
+		t.Fatalf("PVLT0002 compaction estimate differs from PVLT0003 result: estimated=%d actual=%d", usage.EstimatedCompactedBytes, compacted.LogicalBytes)
+	}
+}
+
+func assertStorageUsagePartition(t *testing.T, usage StorageUsage) {
+	t.Helper()
+	parts := []int64{
+		usage.HeaderBytes,
+		usage.ActiveEncryptedBlockBytes,
+		usage.UnusedBlockBytes,
+		usage.UnknownBytes,
+		usage.CurrentMetadataBytes,
+		usage.HistoricalMetadataBytes,
+		usage.UncommittedTailBytes,
+	}
+	var total int64
+	for _, part := range parts {
+		var ok bool
+		total, ok = addUsageBytes(total, part)
+		if !ok {
+			t.Fatal("storage partition overflowed")
+		}
+	}
+	if total != usage.LogicalBytes {
+		t.Fatalf("storage partition accounts for %d of %d logical bytes: %+v", total, usage.LogicalBytes, usage)
 	}
 }
 
@@ -885,6 +1224,14 @@ func TestPVLT0003DeltaIndexesAndCheckpoints(t *testing.T) {
 	if !isWrappedStreamV3Header(finalHeader) || finalCommit.Sequence != streamV3CheckpointInterval+1 || len(finalEntries) != 1 || finalEntries[0].Name != "new.bin" {
 		t.Fatal("checkpoint chain did not reconstruct the latest collection")
 	}
+	usage, err := (Service{}).StorageUsage(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertStorageUsagePartition(t, usage)
+	if usage.TotalTransactions != streamV3CheckpointInterval+1 || usage.TransactionsAfterCheckpoint != 1 || usage.HistoricalMetadataBytes == 0 {
+		t.Fatalf("checkpoint history accounting is incorrect: %+v", usage)
+	}
 }
 
 func TestPVLT0003DefersItemCorruptionDetectionUntilRead(t *testing.T) {
@@ -1219,6 +1566,63 @@ func BenchmarkStreamReadSampledHeap(b *testing.B) {
 		b.ReportMetric(float64(peak-before.HeapAlloc), "sampled-heap-delta-B")
 		_ = reader.Close()
 		_ = session.Close()
+	}
+}
+
+func BenchmarkStreamV3IndexOpen8MiB(b *testing.B) {
+	root := b.TempDir()
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		b.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("m"), 8<<20)
+	if err := os.WriteFile(filepath.Join(source, "payload.bin"), content, 0600); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(destination, archiveName)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		session, err := (Service{}).OpenSession(path, testPassword)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := session.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStorageUsage1000Files(b *testing.B) {
+	root := b.TempDir()
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		b.Fatal(err)
+	}
+	for i := 0; i < 1000; i++ {
+		name := fmt.Sprintf("item-%06d.bin", i)
+		content := []byte(fmt.Sprintf("deterministic-payload-%06d", i))
+		if err := os.WriteFile(filepath.Join(source, name), content, 0600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(destination, archiveName)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		usage, err := (Service{}).StorageUsage(path, testPassword)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if !usage.AccountingComplete || usage.ActiveFileCount != 1000 {
+			b.Fatalf("unexpected benchmark accounting result: %+v", usage)
+		}
 	}
 }
 

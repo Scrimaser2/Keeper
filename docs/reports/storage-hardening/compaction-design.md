@@ -1,19 +1,21 @@
 # Compaction design
 
-Status: **baseline behavior confirmed; target design pending implementation and fault-injection evidence**.
+Status: **manual safe-compaction hardening implemented; focused tests PASS; crash-injection and automatic scheduling remain open**.
 
 ## Existing behavior
 
 `Service.Compact` takes the collection's exclusive cross-process lock for the full operation. `compactStreamV3` opens the source, reads the current index, creates a sibling temporary file (`os.CreateTemp`, mode 0600), copies and authenticates each live encrypted record, writes a fresh checkpoint, syncs through the final commit seal, closes the files, then atomically renames the candidate over the collection. A failure before rename leaves the original path untouched; ordinary error paths remove the temp file. Existing file handles continue to refer to the old inode/snapshot on supported platform semantics.
 
-There is no disk-space check, progress/cancel API, directory sync, startup temp recovery, or compaction operation state in this baseline. The implementation uses bounded chunk readers, but no explicit I/O throttle. The lock prevents cooperating writers from changing the generation while compaction runs; it also means writers wait for the full copy/verification duration.
+The current implementation adds exact accounting preflight, a 1 MiB bounded reserve, repeated free-space checks, byte progress, cancellation during copy/verification, and a non-cancellable publication stage. It copies bounded encrypted-record chunks, authenticates every candidate payload, compares candidate metadata with the source snapshot, syncs the candidate, checks the source generation, atomically renames, syncs the parent directory on Unix, and reopens/validates the published result. Temporary candidates are mode 0600 and are removed on ordinary error/cancellation paths. Windows currently has no directory fsync implementation in this package; do not claim parent-directory durability there.
+
+The lock still covers the full operation. A source-size/modtime/inode recheck under the cooperative cross-process lock prevents publication over an observed changed snapshot, but systematic hostile external replacement and power-loss behavior are not established. No startup cleanup scans for abandoned temp files yet, because safe ownership/age detection is still unresolved.
 
 ## Target responsibilities
 
 1. `StorageUsage`: read bounded metadata and produce accounted ranges plus explicit unknown bytes.
 2. `CompactionPolicy`: pure decision function over usage, settings, last-run time, idle state, and blockers.
-3. `CompactionScheduler`: one bounded worker per active container, debounce/cooldown, bounded retries for transient errors, lifecycle cancellation.
-4. `Compactor`: snapshot, space preflight, copy live records, validate candidate, sync, revalidate generation, publish atomically, sync containing directory where supported, clean temp on failure.
+3. `CompactionScheduler`: one bounded worker per active container, debounce/cooldown, bounded retries for transient errors, lifecycle cancellation. **Not implemented.**
+4. `Compactor`: snapshot, space preflight, copy live records, validate candidate, sync, revalidate generation, publish atomically, sync containing directory where supported, clean temp on failure. **Implemented; crash-fault coverage pending.**
 5. `OperationState`: operation/container IDs, stage, processed bytes, cancellability boundary, wait reason, and terminal result.
 6. UI: display storage and operation state; no compaction policy in GUI callbacks.
 
@@ -31,8 +33,10 @@ Before rename: all failures must leave the source path and confirmed contents in
 
 ## Unresolved design points
 
-- Portable free-space query and APFS allocated-size measurement.
-- Cancellation semantics during record copy versus non-cancellable publication.
+- APFS allocated-size semantics are filesystem-reported and may not equal exclusive physical allocation for clones/snapshots.
+- Cancellation is honored through candidate verification and stops at atomic publication.
 - Recovery policy for abandoned sibling temp files without deleting another live process's file.
 - Retry classification and persistence of auto-compaction settings.
-- Whether `fsync` on parent directories is available/reliable on each supported platform.
+- Directory fsync currently exists on Unix and is a documented no-op on Windows; power-loss guarantees are unverified.
+
+Focused local tests passing: `TestPVLT0003CompactionDropsDeletedPayload`, `TestCompactionCancellationAndByteProgress`, `TestCompactionFreeSpacePreflight`, `TestCompactionPreservesExistingReadSession`, `TestStorageUsagePVLT0002Compatibility`, and `TestCompactionRejectsDamagedLivePayload`. Run the full suite before accepting this phase. The measured full-lock duration for production-sized containers is NOT RUN.
