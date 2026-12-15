@@ -26,11 +26,11 @@ Do not introduce optimistic compaction or a short-lock publication protocol unti
 - Preflight requires estimated candidate bytes plus a bounded 1 MiB reserve, and free space is rechecked while writing.
 - Existing read sessions keep their old file handle/snapshot on tested local behavior. Windows and power-loss behavior remain unverified.
 - Unix parent-directory sync is attempted. The current Windows implementation cannot provide portable directory fsync through the package's APIs and does not claim that guarantee.
-- Ordinary pre-publication failures/cancellation preserve the source and remove the temporary candidate. Crash abandonment cleanup is not implemented.
+- Ordinary pre-publication failures/cancellation preserve the source and remove the temporary candidate. After process termination, the next successful collection open removes only matching regular, non-symlink operation candidates while holding that collection's lock. This does not establish power-loss durability.
 
 ## Evidence
 
-Focused local tests: `TestCompactionCancellationAndByteProgress`, `TestCompactionFreeSpacePreflight`, `TestCompactionPreservesExistingReadSession`, `TestPVLT0003CompactionDropsDeletedPayload`, and `TestCompactionRejectsDamagedLivePayload`.
+Focused local tests: `TestCompactionCancellationAndByteProgress`, `TestCompactionFreeSpacePreflight`, `TestCompactionPreservesExistingReadSession`, `TestPVLT0003CompactionDropsDeletedPayload`, `TestCompactionRejectsDamagedLivePayload`, `TestCompactionSerializesConcurrentDeletionAtPublication`, `TestCompetingCompactionsAcrossProcesses`, and `TestCompactionFilesystemFailureBoundaries`.
 
 Reproduce with:
 
@@ -40,4 +40,4 @@ go test ./internal/vault -run '^(TestCompactionCancellationAndByteProgress|TestC
 
 ## Follow-up
 
-Measure lock hold time and progress reporting under representative file counts and byte sizes. Add deterministic crash/fault points at candidate write, sync, validation, rename, and directory-sync boundaries. Until then, this ADR describes local process-level behavior, not hardware power-loss durability.
+Bounded cross-process stress and package-level errors at copy/sync/rename/directory-sync boundaries now pass. Production-sized lock hold times, actual syscall error injection, and progress behavior under representative file counts and byte sizes remain to be measured. This ADR describes tested local process behavior, not hardware power-loss durability.
