@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -18,6 +19,7 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"time"
 )
 
 func validateTombstones(names []string) error {
@@ -223,7 +225,7 @@ func openStreamV3Header(header []byte, password string) (cipher.AEAD, streamV3Ke
 }
 
 func writeStreamV3KeySlot(header []byte, slot int, generation uint64, dek []byte, kekAEAD cipher.AEAD) error {
-	if slot < 0 || slot >= streamV3KeySlots || len(header) < streamV3WrappedSize || len(dek) != 32 {
+	if slot < 0 || slot >= streamV3KeySlots || generation == 0 || len(header) < streamV3WrappedSize || len(dek) != 32 {
 		return errors.New("invalid PVLT0003 key slot")
 	}
 	offset := streamV3CoreSize + slot*streamV3KeySlotSize
@@ -273,6 +275,9 @@ func rewrapStreamV3Key(path, currentPassword, newPassword string) error {
 			maxGeneration = generation
 		}
 	}
+	if maxGeneration == ^uint64(0) {
+		return errors.New("PVLT0003 key-slot generation is exhausted or damaged")
+	}
 	target := 1 - selected.Index
 	if err := writeStreamV3KeySlot(header, target, maxGeneration+1, selected.DEK, kekAEAD); err != nil {
 		return err
@@ -281,9 +286,11 @@ func rewrapStreamV3Key(path, currentPassword, newPassword string) error {
 	if _, err := file.WriteAt(header[streamV3CoreSize+target*streamV3KeySlotSize:streamV3CoreSize+(target+1)*streamV3KeySlotSize], targetOffset); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("keyslot.new-write")
 	if err := file.Sync(); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("keyslot.new-sync")
 	zeroSlot := make([]byte, streamV3KeySlotSize)
 	for slot := 0; slot < streamV3KeySlots; slot++ {
 		if slot == target {
@@ -294,7 +301,12 @@ func rewrapStreamV3Key(path, currentPassword, newPassword string) error {
 			return err
 		}
 	}
-	return file.Sync()
+	reachFaultInjectionPoint("keyslot.old-clear")
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	reachFaultInjectionPoint("keyslot.old-clear-sync")
+	return nil
 }
 
 func readStreamV3IndexFile(file *os.File, password string) ([]byte, cipher.AEAD, []Entry, []Tag, streamV3Commit, error) {
@@ -338,6 +350,44 @@ func readStreamV3IndexFile(file *os.File, password string) ([]byte, cipher.AEAD,
 		return nil, nil, nil, nil, zero, err
 	}
 	return header, aead, entries, tags, commit, nil
+}
+
+func readStreamV3IndexWithSessionKey(file *os.File, sessionHeader []byte, sessionAEAD cipher.AEAD) ([]byte, cipher.AEAD, []Entry, []Tag, streamV3Commit, error) {
+	var zero streamV3Commit
+	if sessionAEAD == nil || (len(sessionHeader) != streamHeaderSize && len(sessionHeader) != streamV3WrappedSize) {
+		return nil, nil, nil, nil, zero, errors.New("invalid PVLT0003 session key context")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, nil, nil, zero, err
+	}
+	if info.Size() < int64(len(sessionHeader))+streamV3FooterSize {
+		return nil, nil, nil, nil, zero, errors.New("not a supported PVLT0003 collection")
+	}
+	header := make([]byte, len(sessionHeader))
+	if _, err := file.ReadAt(header, 0); err != nil {
+		return nil, nil, nil, nil, zero, err
+	}
+	if string(header[:8]) != streamV3Magic {
+		return nil, nil, nil, nil, zero, errors.New("open session key belongs to a different PVLT0003 collection")
+	}
+	sameKeyCore := false
+	if isWrappedStreamV3Header(header) && isWrappedStreamV3Header(sessionHeader) {
+		sameKeyCore = bytes.Equal(header[:streamV3CoreSize], sessionHeader[:streamV3CoreSize])
+	} else if len(sessionHeader) == streamHeaderSize && len(header) == streamHeaderSize &&
+		(string(sessionHeader[:8]) == streamMagic || string(sessionHeader[:8]) == streamV3Magic) {
+		sameKeyCore = bytes.Equal(header[8:], sessionHeader[8:])
+	} else {
+		sameKeyCore = bytes.Equal(header, sessionHeader)
+	}
+	if !sameKeyCore {
+		return nil, nil, nil, nil, zero, errors.New("PVLT0003 header changed since the session was opened")
+	}
+	commit, entries, tags, err := findLatestStreamV3Commit(file, info.Size(), header, sessionAEAD, int64(len(header)))
+	if err != nil {
+		return nil, nil, nil, nil, zero, err
+	}
+	return header, sessionAEAD, entries, tags, commit, nil
 }
 
 func findLatestStreamV3Commit(file *os.File, fileSize int64, header []byte, aead cipher.AEAD, headerSize int64) (streamV3Commit, []Entry, []Tag, error) {
@@ -467,17 +517,35 @@ func readStreamV3CommitWithManifestAt(file *os.File, fileSize, footerOffset int6
 
 func readStreamV3CommitWithManifestAtDepth(file *os.File, fileSize, footerOffset int64, header []byte, aead cipher.AEAD, headerSize int64, depth int, manifestOutput *streamV3Manifest) (streamV3Commit, []Entry, []Tag, bool) {
 	var commit streamV3Commit
+	var rootManifest streamV3Manifest
+	byName := make(map[string]Entry)
+	if !readStreamV3CommitIntoMap(file, fileSize, footerOffset, header, aead, headerSize, depth, &rootManifest, &byName, &commit) {
+		return streamV3Commit{}, nil, nil, false
+	}
+	entries := make([]Entry, 0, len(byName))
+	for _, entry := range byName {
+		entries = append(entries, entry)
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	if manifestOutput != nil {
+		*manifestOutput = rootManifest
+	}
+	return commit, entries, makeTagCatalog(rootManifest.Tags, tagsFromEntries(entries)), true
+}
+
+func readStreamV3CommitIntoMap(file *os.File, fileSize, footerOffset int64, header []byte, aead cipher.AEAD, headerSize int64, depth int, rootManifest *streamV3Manifest, byName *map[string]Entry, commitOutput *streamV3Commit) bool {
+	var commit streamV3Commit
 	if depth > streamV3CheckpointInterval {
-		return commit, nil, nil, false
+		return false
 	}
 	if footerOffset < headerSize || footerOffset+streamV3FooterSize > fileSize {
-		return commit, nil, nil, false
+		return false
 	}
 	if _, err := file.ReadAt(commit.Footer[:], footerOffset); err != nil {
-		return commit, nil, nil, false
+		return false
 	}
 	if string(commit.Footer[:8]) != streamV3CommitMagic {
-		return commit, nil, nil, false
+		return false
 	}
 	commit.IndexOffset = int64(binary.BigEndian.Uint64(commit.Footer[8:16]))
 	commit.IndexLength = int64(binary.BigEndian.Uint64(commit.Footer[16:24]))
@@ -494,116 +562,112 @@ func readStreamV3CommitWithManifestAtDepth(file *os.File, fileSize, footerOffset
 	}
 	maxIndex := int64(maxIndexSize + nonceSize + aead.Overhead())
 	if commit.Sequence == 0 || commit.IndexOffset < headerSize || commit.IndexOffset > footerOffset || commit.IndexLength < int64(nonceSize+aead.Overhead()) || commit.IndexLength > maxIndex || commit.IndexLength != footerOffset-commit.IndexOffset {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	index := make([]byte, commit.IndexLength)
 	if _, err := file.ReadAt(index, commit.IndexOffset); err != nil {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	plain, err := aead.Open(nil, index[:nonceSize], index[nonceSize:], streamV3IndexAAD(header))
 	if err != nil {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	var manifest streamV3Manifest
 	if err := json.Unmarshal(plain, &manifest); err != nil {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	if err := validateTombstones(manifest.Tombstones); err != nil {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	if manifest.Sequence != commit.Sequence || manifest.PreviousCommit != commit.PreviousOffset {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	if commit.Sequence == 1 {
 		if commit.PreviousOffset != 0 || manifest.PreviousCommitHash != "" {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 	} else {
 		if commit.PreviousOffset < headerSize || commit.PreviousOffset > footerOffset-streamV3FooterSize {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 		var previous [streamV3FooterSize]byte
 		if _, err := file.ReadAt(previous[:], commit.PreviousOffset); err != nil || string(previous[:8]) != streamV3CommitMagic {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 		previousHash := sha256.Sum256(previous[:])
 		if binary.BigEndian.Uint64(previous[24:32])+1 != commit.Sequence || manifest.PreviousCommitHash != hex.EncodeToString(previousHash[:]) {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 	}
 	if manifest.IntegrityMode != "" && manifest.IntegrityMode != "records" {
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
 	if manifest.IntegrityMode == "records" {
 		if manifest.TransactionDigest != "" || commit.FooterSize != streamV3CommitRecordSize {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 	}
-	var entries []Entry
-	var tags []Tag
 	switch manifest.IndexMode {
 	case "", "snapshot": // Empty mode is the original PVLT0003 full-index format.
 		if len(manifest.Upserts) != 0 || len(manifest.Deletes) != 0 {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
-		entries, tags, err = parseStreamManifestWithHeader(plain, commit.IndexOffset, headerSize)
-		if err != nil {
-			return streamV3Commit{}, nil, nil, false
+		if err := validateEntryCount(len(manifest.Entries)); err != nil {
+			return false
+		}
+		if err := validateStreamEntriesFrom(manifest.Entries, commit.IndexOffset, headerSize); err != nil {
+			return false
+		}
+		clear(*byName)
+		for _, entry := range manifest.Entries {
+			(*byName)[entry.Name] = entry
 		}
 	case "delta":
 		if commit.Sequence == 1 || len(manifest.Entries) != 0 || len(manifest.Upserts) > maxEntries || len(manifest.Deletes) > maxEntries {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
 		if err := validateTombstones(manifest.Deletes); err != nil {
-			return streamV3Commit{}, nil, nil, false
+			return false
 		}
-		_, previousEntries, _, ok := readStreamV3CommitAtDepth(file, fileSize, commit.PreviousOffset, header, aead, headerSize, depth+1)
-		if !ok {
-			return streamV3Commit{}, nil, nil, false
-		}
-		byName := make(map[string]Entry, len(previousEntries)+len(manifest.Upserts))
-		for _, entry := range previousEntries {
-			byName[entry.Name] = entry
+		if !readStreamV3CommitIntoMap(file, fileSize, commit.PreviousOffset, header, aead, headerSize, depth+1, nil, byName, nil) {
+			return false
 		}
 		upsertNames := make(map[string]struct{}, len(manifest.Upserts))
 		for _, entry := range manifest.Upserts {
 			if _, exists := upsertNames[entry.Name]; exists {
-				return streamV3Commit{}, nil, nil, false
+				return false
 			}
 			upsertNames[entry.Name] = struct{}{}
 		}
 		for _, name := range manifest.Deletes {
-			if _, exists := byName[name]; !exists {
-				return streamV3Commit{}, nil, nil, false
+			if _, exists := (*byName)[name]; !exists {
+				return false
 			}
-			delete(byName, name)
+			delete(*byName, name)
 		}
 		for _, entry := range manifest.Upserts {
-			byName[entry.Name] = entry
+			(*byName)[entry.Name] = entry
 		}
-		if err := validateEntryCount(len(byName)); err != nil {
-			return streamV3Commit{}, nil, nil, false
+		if err := validateEntryCount(len(*byName)); err != nil {
+			return false
 		}
-		entries = make([]Entry, 0, len(byName))
-		for _, entry := range byName {
+		entries := make([]Entry, 0, len(*byName))
+		for _, entry := range *byName {
 			entries = append(entries, entry)
 		}
-		sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
-		snapshot, err := json.Marshal(streamManifest{Entries: entries, Tags: manifest.Tags})
-		if err != nil {
-			return streamV3Commit{}, nil, nil, false
-		}
-		entries, tags, err = parseStreamManifestWithHeader(snapshot, commit.IndexOffset, headerSize)
-		if err != nil {
-			return streamV3Commit{}, nil, nil, false
+		if err := validateStreamEntriesFrom(entries, commit.IndexOffset, headerSize); err != nil {
+			return false
 		}
 	default:
-		return streamV3Commit{}, nil, nil, false
+		return false
 	}
-	if manifestOutput != nil {
-		*manifestOutput = manifest
+	if rootManifest != nil {
+		*rootManifest = manifest
 	}
-	return commit, entries, tags, true
+	if commitOutput != nil {
+		*commitOutput = commit
+	}
+	return true
 }
 
 func appendStreamV3Transaction(path, password string, entries []Entry, tags []Tag, sources map[string]io.Reader) error {
@@ -643,7 +707,7 @@ func upgradeStreamV2ToV3(path, password string) error {
 		return err
 	}
 	defer oldFile.Close()
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-v2-upgrade-*")
+	temp, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-v2-upgrade", path))
 	if err != nil {
 		return err
 	}
@@ -691,13 +755,27 @@ func upgradeStreamV2ToV3(path, password string) error {
 		_ = temp.Close()
 		return err
 	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	reachFaultInjectionPoint("migration.v2-candidate-synced")
 	if err := temp.Close(); err != nil {
 		return err
 	}
 	if err := oldFile.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	reachFaultInjectionPoint("migration.v2-before-rename")
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	reachFaultInjectionPoint("migration.v2-after-rename")
+	if err := syncDirectory(path); err != nil {
+		return fmt.Errorf("PVLT0002 migration was installed but its directory could not be synchronized: %w", err)
+	}
+	reachFaultInjectionPoint("migration.v2-directory-synced")
+	return nil
 }
 
 func upgradeStreamV3ToWrapped(path, password string) error {
@@ -721,7 +799,7 @@ func upgradeStreamV3ToWrapped(path, password string) error {
 	if err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-v3-wrap-*")
+	temp, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-v3-wrap", path))
 	if err != nil {
 		return err
 	}
@@ -762,13 +840,27 @@ func upgradeStreamV3ToWrapped(path, password string) error {
 		_ = temp.Close()
 		return err
 	}
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	reachFaultInjectionPoint("migration.v3-wrap-candidate-synced")
 	if err := temp.Close(); err != nil {
 		return err
 	}
 	if err := oldFile.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	reachFaultInjectionPoint("migration.v3-wrap-before-rename")
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	reachFaultInjectionPoint("migration.v3-wrap-after-rename")
+	if err := syncDirectory(path); err != nil {
+		return fmt.Errorf("PVLT0003 key-envelope migration was installed but its directory could not be synchronized: %w", err)
+	}
+	reachFaultInjectionPoint("migration.v3-wrap-directory-synced")
+	return nil
 }
 
 func makeEntryReaders(file *os.File, aead cipher.AEAD, entries []Entry) map[string]io.Reader {
@@ -816,6 +908,7 @@ func appendStreamV3Contents(file *os.File, header []byte, aead cipher.AEAD, oldB
 				return fmt.Errorf("write item %q: %w", entry.Name, err)
 			}
 			*entry = updated
+			reachFaultInjectionPoint("append.payload")
 			continue
 		}
 		old, ok := oldByName[entry.Name]
@@ -875,9 +968,11 @@ func appendStreamV3Contents(file *os.File, header []byte, aead cipher.AEAD, oldB
 	if _, err := file.Write(sealed); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("append.index-write")
 	if err := file.Sync(); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("append.index-sync")
 	footerOffset, err := file.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
@@ -894,17 +989,24 @@ func appendStreamV3Contents(file *os.File, header []byte, aead cipher.AEAD, oldB
 	if _, err := file.Write(footer[:]); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("append.footer-write")
 	if err := file.Sync(); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("append.footer-sync")
 	if _, err := file.Write(streamV3CommitSeal(footer[:])); err != nil {
 		return err
 	}
-	return file.Sync()
+	reachFaultInjectionPoint("append.seal-write")
+	if err := file.Sync(); err != nil {
+		return err
+	}
+	reachFaultInjectionPoint("append.seal-sync")
+	return nil
 }
 
 func createStreamV3Atomically(path string, header []byte, aead cipher.AEAD, entries []Entry, tags []Tag, sources map[string]io.Reader) error {
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-v3-create-*")
+	temp, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-v3-create", path))
 	if err != nil {
 		return err
 	}
@@ -921,7 +1023,10 @@ func createStreamV3Atomically(path string, header []byte, aead cipher.AEAD, entr
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	return syncDirectory(path)
 }
 
 func rotateStreamV3DataKey(path, password string) error {
@@ -942,7 +1047,7 @@ func rotateStreamV3DataKey(path, password string) error {
 		return err
 	}
 	sources := makeEntryReaders(oldFile, oldAEAD, entries)
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-v3-key-rotation-*")
+	temp, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-v3-key-rotation", path))
 	if err != nil {
 		closeEntryReaders(sources)
 		return err
@@ -960,13 +1065,27 @@ func rotateStreamV3DataKey(path, password string) error {
 		return err
 	}
 	closeEntryReaders(sources)
+	if err := temp.Sync(); err != nil {
+		_ = temp.Close()
+		return err
+	}
+	reachFaultInjectionPoint("rotation.candidate-synced")
 	if err := temp.Close(); err != nil {
 		return err
 	}
 	if err := oldFile.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempPath, path)
+	reachFaultInjectionPoint("rotation.before-rename")
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	reachFaultInjectionPoint("rotation.after-rename")
+	if err := syncDirectory(path); err != nil {
+		return fmt.Errorf("DEK rotation was installed but its directory could not be synchronized: %w", err)
+	}
+	reachFaultInjectionPoint("rotation.directory-synced")
+	return nil
 }
 
 func compactStreamV3(path, password string) error {
@@ -981,7 +1100,6 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	directory := filepath.Dir(path)
 	source, err := os.Open(path)
 	if err != nil {
 		return err
@@ -1010,10 +1128,70 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 	if err != nil {
 		return err
 	}
+	return compactStreamV3Snapshot(path, source, sourceInfo, string(magic[:]), header, aead, entries, tags, expectedSize, options, true, password)
+}
+
+func compactionTempPrefix(path string) string {
+	return vaultTempPrefix(".vault-v3-compact", path)
+}
+
+func vaultTempPrefix(kind, path string) string {
+	if absolute, err := filepath.Abs(path); err == nil {
+		path = filepath.Clean(absolute)
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(path)))
+	return fmt.Sprintf("%s-%x-", kind, sum[:8])
+}
+
+func cleanupAbandonedOperationTemps(path string) error {
+	for _, kind := range []string{
+		".vault-v3-compact",
+		".vault-v3-key-rotation",
+		".vault-v3-wrap",
+		".vault-v2-upgrade",
+		".vault-v3-create",
+		".vault-stream",
+		".vault-upgrade",
+	} {
+		pattern := filepath.Join(filepath.Dir(path), vaultTempPrefix(kind, path)+"*")
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			return err
+		}
+		for _, candidate := range matches {
+			info, err := os.Lstat(candidate)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				continue
+			}
+			if err := os.Remove(candidate); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func compactStreamV3Snapshot(path string, source *os.File, sourceInfo os.FileInfo, sourceFormat string, header []byte, aead cipher.AEAD, entries []Entry, tags []Tag, expectedSize int64, options CompactionOptions, allowRewrap bool, password string) error {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	defer source.Close()
+	directory := filepath.Dir(path)
 	outputHeader, outputAEAD := header, aead
-	if string(magic[:]) == streamMagic || !isWrappedStreamV3Header(header) {
+	var err error
+	if allowRewrap && (sourceFormat == streamMagic || !isWrappedStreamV3Header(header)) {
 		var dek []byte
-		if string(magic[:]) == streamMagic {
+		if sourceFormat == streamMagic {
 			rounds := int(binary.BigEndian.Uint64(header[8+saltSize : streamHeaderSize]))
 			dek = deriveKey([]byte(password), header[8:8+saltSize], rounds)
 		} else {
@@ -1051,12 +1229,15 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	temp, err := os.CreateTemp(directory, ".vault-v3-compact-*")
+	temp, err := os.CreateTemp(directory, compactionTempPrefix(path))
 	if err != nil {
 		return err
 	}
 	tempPath := temp.Name()
-	defer os.Remove(tempPath)
+	defer func() {
+		_ = os.Remove(tempPath)
+		reachFaultInjectionPoint("compaction.temp-cleanup")
+	}()
 	if _, err := temp.Write(outputHeader); err != nil {
 		_ = temp.Close()
 		return err
@@ -1067,6 +1248,7 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 	var copiedBytes int64
 	lastCopyReport := int64(0)
 	lastSpaceCheck := int64(0)
+	copyStarted := time.Now()
 	copyStart := int64(len(outputHeader))
 	checkRemainingSpace := func(processed int64) error {
 		remaining := expectedSize - copyStart - processed + compactionFreeSpaceReserve
@@ -1094,6 +1276,18 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 		section := io.NewSectionReader(source, entry.Offset, entryBytes)
 		copyErr := copyEncryptedRecordWithContext(ctx, temp, section, entryBytes, func(written int64) error {
 			copiedBytes += written
+			if options.MaxBytesPerSecond > 0 {
+				targetElapsed := time.Duration(float64(copiedBytes) * float64(time.Second) / float64(options.MaxBytesPerSecond))
+				if delay := targetElapsed - time.Since(copyStarted); delay > 0 {
+					timer := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return ctx.Err()
+					case <-timer.C:
+					}
+				}
+			}
 			if copiedBytes-lastSpaceCheck >= 16<<20 || copiedBytes == encryptedTotal {
 				lastSpaceCheck = copiedBytes
 				if err := checkRemainingSpace(copiedBytes); err != nil {
@@ -1142,7 +1336,15 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 		_ = temp.Close()
 		return fmt.Errorf("compaction candidate size mismatch: expected %d bytes, got %d", expectedSize, candidateInfo.Size())
 	}
-	candidateHeader, candidateAEAD, candidateEntries, candidateTags, _, err := readStreamV3IndexFile(temp, password)
+	var candidateHeader []byte
+	var candidateAEAD cipher.AEAD
+	var candidateEntries []Entry
+	var candidateTags []Tag
+	if allowRewrap {
+		candidateHeader, candidateAEAD, candidateEntries, candidateTags, _, err = readStreamV3IndexFile(temp, password)
+	} else {
+		candidateHeader, candidateAEAD, candidateEntries, candidateTags, _, err = readStreamV3IndexWithSessionKey(temp, outputHeader, outputAEAD)
+	}
 	if err != nil {
 		_ = temp.Close()
 		return fmt.Errorf("validate compacted candidate index: %w", err)
@@ -1179,6 +1381,7 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 		_ = temp.Close()
 		return err
 	}
+	reachFaultInjectionPoint("compaction.candidate-synced")
 	if err := temp.Close(); err != nil {
 		return err
 	}
@@ -1189,17 +1392,27 @@ func compactStreamV3WithOptions(path, password string, expectedSize int64, optio
 		return err
 	}
 	notifyCompactionProgress(options, CompactionStagePublishing, encryptedTotal, encryptedTotal, false)
+	reachFaultInjectionPoint("compaction.before-rename")
 	if err := os.Rename(tempPath, path); err != nil {
 		return err
 	}
+	reachFaultInjectionPoint("compaction.after-rename")
 	if err := syncDirectory(path); err != nil {
 		return fmt.Errorf("container was replaced but its directory could not be synchronized: %w", err)
 	}
+	reachFaultInjectionPoint("compaction.directory-synced")
 	published, err := os.Open(path)
 	if err != nil {
 		return fmt.Errorf("container was replaced but could not be reopened for validation: %w", err)
 	}
-	_, _, publishedEntries, publishedTags, _, validateErr := readStreamV3IndexFile(published, password)
+	var publishedEntries []Entry
+	var publishedTags []Tag
+	var validateErr error
+	if allowRewrap {
+		_, _, publishedEntries, publishedTags, _, validateErr = readStreamV3IndexFile(published, password)
+	} else {
+		_, _, publishedEntries, publishedTags, _, validateErr = readStreamV3IndexWithSessionKey(published, outputHeader, outputAEAD)
+	}
 	closeErr := published.Close()
 	if validateErr != nil {
 		return fmt.Errorf("container was replaced but post-publication validation failed: %w", validateErr)

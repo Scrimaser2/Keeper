@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -529,6 +530,90 @@ func TestCompactionPreservesExistingReadSession(t *testing.T) {
 	}
 }
 
+func TestCompactSessionUsesLatestCommittedGeneration(t *testing.T) {
+	root := t.TempDir()
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	want := bytes.Repeat([]byte("latest-generation-after-open\x00"), 2048)
+	if err := os.WriteFile(filepath.Join(source, "keep.bin"), want, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "remove.bin"), []byte("tombstone"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	collection := filepath.Join(destination, archiveName)
+	session, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := (Service{}).Delete(collection, testPassword, "remove.bin"); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := session.StorageUsage()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.ActiveFileCount != 1 || usage.ReclaimableBytes == 0 {
+		t.Fatalf("session key did not observe the latest committed accounting: %+v", usage)
+	}
+	if err := (Service{}).CompactSessionWithOptions(session, CompactionOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	items := opened.Items()
+	if len(items) != 1 || items[0].Name != "keep.bin" {
+		t.Fatalf("session compaction lost or resurrected entries: %+v", items)
+	}
+	reader, err := opened.Open("keep.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := io.ReadAll(reader)
+	closeErr := reader.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("session compaction changed the latest live payload")
+	}
+}
+
+func TestCompactSessionRejectsRotatedDEK(t *testing.T) {
+	collection, _ := createTestVault(t, bytes.Repeat([]byte("rotation-generation-check\x00"), 1024))
+	session, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := (Service{}).RotateDataKey(collection, testPassword); err != nil {
+		t.Fatal(err)
+	}
+	if err := (Service{}).CompactSessionWithOptions(session, CompactionOptions{}); err == nil {
+		t.Fatal("stale session key unexpectedly compacted a collection after DEK rotation")
+	}
+	opened, err := (Service{}).OpenSession(collection, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	if len(opened.Items()) != 1 {
+		t.Fatal("rejecting stale session compaction damaged the rotated collection")
+	}
+}
+
 func TestPVLT0003DeleteRetainsPayloadUntilCompaction(t *testing.T) {
 	collection, _ := createTestVault(t, bytes.Repeat([]byte("append-only-reclaim-check\x00"), 64<<10))
 	initial, err := os.Stat(collection)
@@ -763,6 +848,55 @@ func TestStorageUsagePVLT0002Compatibility(t *testing.T) {
 	}
 	if compacted.LogicalBytes != usage.EstimatedCompactedBytes {
 		t.Fatalf("PVLT0002 compaction estimate differs from PVLT0003 result: estimated=%d actual=%d", usage.EstimatedCompactedBytes, compacted.LogicalBytes)
+	}
+}
+
+func TestCompactSessionConvertsPVLT0002WithOpenKeyContext(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy-session.vault")
+	content := bytes.Repeat([]byte("pvlt0002-session-compaction"), 512)
+	header, aead, err := newStreamCipher(testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := Entry{Name: "legacy.bin", Size: int64(len(content)), Hash: hashString(content)}
+	if err := writeInitialStream(path, header, aead, []Entry{entry}, nil, map[string]io.Reader{entry.Name: bytes.NewReader(content)}); err != nil {
+		t.Fatal(err)
+	}
+	session, err := (Service{}).OpenSession(path, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	if err := (Service{}).CompactSessionWithOptions(session, CompactionOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := session.StorageUsage()
+	if err != nil {
+		t.Fatalf("open PVLT0002 session key could not observe the converted PVLT0003 container: %v", err)
+	}
+	assertStorageUsagePartition(t, usage)
+	if !usage.AccountingComplete || usage.ActiveFileCount != 1 {
+		t.Fatalf("converted usage is incomplete: %+v", usage)
+	}
+	opened, err := (Service{}).OpenSession(path, testPassword)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	reader, err := opened.Open(entry.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, readErr := io.ReadAll(reader)
+	closeErr := reader.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatal("PVLT0002 session compaction changed the payload")
 	}
 }
 
@@ -1596,13 +1730,89 @@ func BenchmarkStreamV3IndexOpen8MiB(b *testing.B) {
 	}
 }
 
-func BenchmarkStorageUsage1000Files(b *testing.B) {
+func BenchmarkStreamV3IndexOpen31CommitDeltaChain(b *testing.B) {
 	root := b.TempDir()
 	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
 	if err := os.Mkdir(source, 0700); err != nil {
 		b.Fatal(err)
 	}
-	for i := 0; i < 1000; i++ {
+	if err := os.WriteFile(filepath.Join(source, "payload.bin"), []byte("delta-chain-benchmark"), 0600); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		b.Fatal(err)
+	}
+	path := filepath.Join(destination, archiveName)
+	file, err := os.OpenFile(path, os.O_RDWR, 0600)
+	if err != nil {
+		b.Fatal(err)
+	}
+	header, aead, entries, tags, previous, err := readStreamV3IndexFile(file, testPassword)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if _, err := file.Seek(0, io.SeekEnd); err != nil {
+		b.Fatal(err)
+	}
+	oldByName := make(map[string]Entry, len(entries))
+	for _, entry := range entries {
+		oldByName[entry.Name] = entry
+	}
+	for sequence := 2; sequence <= streamV3CheckpointInterval-1; sequence++ {
+		updatedEntries := append([]Entry(nil), entries...)
+		if err := appendStreamV3Contents(file, header, aead, oldByName, updatedEntries, tags, nil, previous); err != nil {
+			_ = file.Close()
+			b.Fatal(err)
+		}
+		entries = updatedEntries
+		_, _, _, _, previous, err = readStreamV3IndexFile(file, testPassword)
+		if err != nil {
+			_ = file.Close()
+			b.Fatal(err)
+		}
+	}
+	if err := file.Close(); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		session, err := (Service{}).OpenSession(path, testPassword)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := session.Close(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkStorageUsageFiles(b *testing.B) {
+	root := b.TempDir()
+	source, destination := filepath.Join(root, "source"), filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		b.Fatal(err)
+	}
+	fileCount := 1000
+	if value := os.Getenv("KEEPER_BENCH_FILE_COUNT"); value != "" {
+		parsed, err := strconv.Atoi(value)
+		if err != nil || parsed < 1 || parsed > 100_000 {
+			b.Fatalf("KEEPER_BENCH_FILE_COUNT must be between 1 and 100000: %q", value)
+		}
+		fileCount = parsed
+	}
+	maxTestBytes := int64(512 << 20)
+	if value := os.Getenv("KEEPER_TEST_MAX_BYTES"); value != "" {
+		parsed, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || parsed <= 0 {
+			b.Fatalf("KEEPER_TEST_MAX_BYTES must be positive: %q", value)
+		}
+		maxTestBytes = parsed
+	}
+	if int64(fileCount)*512 > maxTestBytes {
+		b.Fatalf("estimated benchmark data exceeds KEEPER_TEST_MAX_BYTES: files=%d limit=%d", fileCount, maxTestBytes)
+	}
+	for i := 0; i < fileCount; i++ {
 		name := fmt.Sprintf("item-%06d.bin", i)
 		content := []byte(fmt.Sprintf("deterministic-payload-%06d", i))
 		if err := os.WriteFile(filepath.Join(source, name), content, 0600); err != nil {
@@ -1620,7 +1830,7 @@ func BenchmarkStorageUsage1000Files(b *testing.B) {
 		if err != nil {
 			b.Fatal(err)
 		}
-		if !usage.AccountingComplete || usage.ActiveFileCount != 1000 {
+		if !usage.AccountingComplete || usage.ActiveFileCount != fileCount {
 			b.Fatalf("unexpected benchmark accounting result: %+v", usage)
 		}
 	}

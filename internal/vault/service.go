@@ -31,6 +31,7 @@ type CreateOptions struct {
 }
 
 type CreateResult struct {
+	CollectionPath     string
 	DuplicateFiles     int
 	SkippedSymlinks    int
 	SkippedHiddenFiles int
@@ -38,8 +39,10 @@ type CreateResult struct {
 }
 
 type CompactionOptions struct {
-	Context  context.Context
-	Progress func(CompactionProgress)
+	Context           context.Context
+	Progress          func(CompactionProgress)
+	TryLock           bool
+	MaxBytesPerSecond int64
 }
 
 type CompactionProgress struct {
@@ -58,6 +61,15 @@ const (
 )
 
 var ErrInsufficientSpace = errors.New("insufficient free disk space for compaction")
+var ErrCollectionBusy = errors.New("collection is busy with another operation")
+
+func CollectionFilePath(destination string) (string, error) {
+	output, err := filepath.Abs(destination)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(output, archiveName), nil
+}
 
 type RestoreOptions struct {
 	Collection  string
@@ -237,6 +249,7 @@ func (Service) Create(options CreateOptions) (CreateResult, error) {
 			_ = closer.Close()
 		}
 	}
+	result.CollectionPath = collectionPath
 	if options.ClearSource {
 		imported := make(map[string]string, len(sourcePaths))
 		for name, path := range sourcePaths {
@@ -433,6 +446,105 @@ func (Service) CompactWithOptions(path, key string, options CompactionOptions) e
 		return err
 	}
 	return compactStreamV3WithOptions(path, key, usage.EstimatedCompactedBytes, options)
+}
+
+// CompactSessionWithOptions compacts the latest PVLT0002/PVLT0003 snapshot using an
+// already-open session's in-memory key context. It does not retain or request a
+// password for delayed background work. The current header and commit are
+// reread under the collection lock before copying, so a newer committed
+// generation is used and a rotated DEK is rejected.
+func (Service) CompactSessionWithOptions(session *Session, options CompactionOptions) error {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, sessionHeader, sessionAEAD, err := session.compactionKeySnapshot()
+	if err != nil {
+		return err
+	}
+	var unlock func()
+	if options.TryLock {
+		var acquired bool
+		unlock, acquired, err = tryLockCollection(path)
+		if err != nil {
+			return err
+		}
+		if !acquired {
+			return ErrCollectionBusy
+		}
+	} else {
+		unlock, err = lockCollection(path)
+		if err != nil {
+			return err
+		}
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	var usage StorageUsage
+	usage.LogicalBytes = sourceInfo.Size()
+	usage.AllocatedBytes, usage.AllocatedBytesAvailable = allocatedFileBytes(sourceInfo)
+	var magic [8]byte
+	if _, err := source.ReadAt(magic[:], 0); err != nil {
+		return err
+	}
+	var outputHeader []byte
+	var aead cipher.AEAD
+	var entries []Entry
+	var tags []Tag
+	var estimatedSize int64
+	if string(magic[:]) == streamMagic {
+		header, currentEntries, currentTags, readErr := readStreamV2IndexWithSessionKey(source, sessionHeader, sessionAEAD)
+		if readErr != nil {
+			return readErr
+		}
+		outputHeader = append([]byte(nil), header...)
+		copy(outputHeader[:8], streamV3Magic)
+		aead, entries, tags = sessionAEAD, currentEntries, currentTags
+		usage, err = storageUsagePVLT0002(path, source, sourceInfo, usage, header, aead, entries, tags, streamHeaderSize)
+		estimatedSize = usage.EstimatedCompactedBytes
+	} else {
+		header, currentAEAD, currentEntries, currentTags, latest, readErr := readStreamV3IndexWithSessionKey(source, sessionHeader, sessionAEAD)
+		if readErr != nil {
+			return readErr
+		}
+		outputHeader, aead, entries, tags = header, currentAEAD, currentEntries, currentTags
+		usage, err = storageUsagePVLT0003(path, source, sourceInfo, usage, header, aead, entries, tags, latest, int64(len(header)))
+		estimatedSize = usage.EstimatedCompactedBytes
+	}
+	if err != nil {
+		return fmt.Errorf("cannot compact without complete storage accounting: %w", err)
+	}
+	if !usage.AccountingComplete {
+		return errors.New("cannot compact a container with unknown storage ranges")
+	}
+	available, availableKnown, err := availableDiskBytes(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("cannot check free disk space for compaction: %w", err)
+	}
+	if !availableKnown {
+		return errors.New("free disk space is unavailable; compaction was not started")
+	}
+	if err := requireFreeSpace(usage.RequiredFreeBytes, available); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return compactStreamV3Snapshot(path, source, sourceInfo, streamV3Magic, outputHeader, aead, entries, tags, estimatedSize, options, false, "")
 }
 
 func requireFreeSpace(required, available int64) error {

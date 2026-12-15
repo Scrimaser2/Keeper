@@ -67,6 +67,9 @@ func (service Service) OpenSession(path, password string) (*Session, error) {
 		return nil, err
 	}
 	defer unlock()
+	if err := cleanupAbandonedOperationTemps(path); err != nil {
+		return nil, fmt.Errorf("clean up interrupted storage-operation files: %w", err)
+	}
 	if err := ensureStreamFormatLocked(path, password); err != nil {
 		return nil, err
 	}
@@ -87,6 +90,64 @@ func (service Service) OpenSession(path, password string) (*Session, error) {
 }
 
 func (session *Session) Path() string { return session.path }
+
+func (session *Session) compactionKeySnapshot() (string, []byte, cipher.AEAD, error) {
+	session.mu.RLock()
+	defer session.mu.RUnlock()
+	if session.closed || session.file == nil {
+		return "", nil, nil, errors.New("collection session is closed")
+	}
+	if len(session.header) < 8 || (string(session.header[:8]) != streamV3Magic && string(session.header[:8]) != streamMagic) || session.aead == nil {
+		return "", nil, nil, errors.New("automatic compaction requires an open PVLT0002 or PVLT0003 session")
+	}
+	return session.path, append([]byte(nil), session.header...), session.aead, nil
+}
+
+func readStreamV2IndexWithSessionKey(file *os.File, sessionHeader []byte, aead cipher.AEAD) ([]byte, []Entry, []Tag, error) {
+	if len(sessionHeader) != streamHeaderSize || string(sessionHeader[:8]) != streamMagic || aead == nil {
+		return nil, nil, nil, errors.New("invalid PVLT0002 session key context")
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if info.Size() < streamHeaderSize+streamTrailerSize {
+		return nil, nil, nil, errors.New("not a supported PVLT0002 collection")
+	}
+	header := make([]byte, streamHeaderSize)
+	if _, err := file.ReadAt(header, 0); err != nil {
+		return nil, nil, nil, err
+	}
+	if !bytes.Equal(header, sessionHeader) {
+		return nil, nil, nil, errors.New("PVLT0002 header changed since the session was opened")
+	}
+	var trailer [streamTrailerSize]byte
+	if _, err := file.ReadAt(trailer[:], info.Size()-streamTrailerSize); err != nil {
+		return nil, nil, nil, err
+	}
+	if string(trailer[:8]) != streamIndexMagic {
+		return nil, nil, nil, errors.New("collection index is missing or damaged")
+	}
+	indexOffset := int64(binary.BigEndian.Uint64(trailer[8:16]))
+	indexLength := int64(binary.BigEndian.Uint64(trailer[16:24]))
+	maxEncryptedIndex := int64(maxIndexSize + nonceSize + aead.Overhead())
+	if indexOffset < streamHeaderSize || indexLength < int64(nonceSize+aead.Overhead()) || indexLength > maxEncryptedIndex || indexOffset > info.Size()-streamTrailerSize || indexLength != info.Size()-streamTrailerSize-indexOffset {
+		return nil, nil, nil, errors.New("invalid collection index bounds")
+	}
+	indexBlock := make([]byte, indexLength)
+	if _, err := file.ReadAt(indexBlock, indexOffset); err != nil {
+		return nil, nil, nil, err
+	}
+	plain, err := aead.Open(nil, indexBlock[:nonceSize], indexBlock[nonceSize:], header)
+	if err != nil {
+		return nil, nil, nil, errors.New("decryption failed (wrong key or damaged collection)")
+	}
+	entries, tags, err := parseStreamManifestWithHeader(plain, indexOffset, streamHeaderSize)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return header, entries, tags, nil
+}
 
 func (session *Session) Items() []Entry {
 	session.mu.RLock()
@@ -330,7 +391,7 @@ func ensureStreamFormatLocked(path, password string) error {
 	for name, data := range files {
 		sources[name] = bytes.NewReader(data)
 	}
-	candidate, err := os.CreateTemp(filepath.Dir(path), ".vault-upgrade-*")
+	candidate, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-upgrade", path))
 	if err != nil {
 		return err
 	}
@@ -351,7 +412,7 @@ func ensureStreamFormatLocked(path, password string) error {
 	if err := os.Rename(converted, path); err != nil {
 		return fmt.Errorf("collection converted and original saved as %s, but upgrade could not be installed: %w", backup, err)
 	}
-	return nil
+	return syncDirectory(path)
 }
 
 func backupLegacyFile(path string) (string, error) {
@@ -608,7 +669,7 @@ func writeStreamAtomically(path string, header []byte, aead cipher.AEAD, oldEntr
 		}
 		defer oldFile.Close()
 	}
-	temp, err := os.CreateTemp(filepath.Dir(path), ".vault-stream-*")
+	temp, err := os.CreateTemp(filepath.Dir(path), vaultTempPrefix(".vault-stream", path))
 	if err != nil {
 		return err
 	}
@@ -672,7 +733,10 @@ func writeStreamAtomically(path string, header []byte, aead cipher.AEAD, oldEntr
 		}
 		oldFile = nil
 	}
-	return os.Rename(tempPath, path)
+	if err := os.Rename(tempPath, path); err != nil {
+		return err
+	}
+	return syncDirectory(path)
 }
 
 func writeEncryptedEntry(output *os.File, aead cipher.AEAD, entry Entry, source io.Reader) (Entry, error) {
@@ -706,6 +770,7 @@ func writeEncryptedEntry(output *os.File, aead cipher.AEAD, entry Entry, source 
 		if _, err := output.Write(sealed); err != nil {
 			return entry, err
 		}
+		reachFaultInjectionPoint("append.payload-block")
 		for i := range plain {
 			plain[i] = 0
 		}

@@ -36,6 +36,19 @@ type StorageUsage struct {
 	UnknownReason               string
 }
 
+func ReclaimedStorageBytes(before, after StorageUsage) (int64, bool) {
+	if before.AllocatedBytesAvailable && after.AllocatedBytesAvailable {
+		if before.AllocatedBytes <= after.AllocatedBytes {
+			return 0, true
+		}
+		return before.AllocatedBytes - after.AllocatedBytes, true
+	}
+	if before.LogicalBytes <= after.LogicalBytes {
+		return 0, false
+	}
+	return before.LogicalBytes - after.LogicalBytes, false
+}
+
 type usageRange struct {
 	offset int64
 	size   int64
@@ -75,7 +88,11 @@ func (Service) StorageUsage(path, password string) (StorageUsage, error) {
 		return unknownStorageUsage(usage, err)
 	}
 	if string(magic[:]) == streamMagic {
-		return storageUsagePVLT0002(path, file, initial, usage, password)
+		header, aead, entries, tags, err := readStreamIndexFile(file, password)
+		if err != nil {
+			return unknownStorageUsage(usage, err)
+		}
+		return storageUsagePVLT0002(path, file, initial, usage, header, aead, entries, tags, streamV3WrappedSize)
 	}
 	if string(magic[:]) != streamV3Magic {
 		return unknownStorageUsage(usage, errors.New("container format is not supported for storage accounting"))
@@ -85,7 +102,16 @@ func (Service) StorageUsage(path, password string) (StorageUsage, error) {
 	if err != nil {
 		return unknownStorageUsage(usage, err)
 	}
+	targetHeaderSize := int64(len(header))
+	if !isWrappedStreamV3Header(header) {
+		targetHeaderSize = streamV3WrappedSize
+	}
+	return storageUsagePVLT0003(path, file, initial, usage, header, aead, entries, tags, latest, targetHeaderSize)
+}
+
+func storageUsagePVLT0003(path string, file *os.File, initial os.FileInfo, usage StorageUsage, header []byte, aead cipher.AEAD, entries []Entry, tags []Tag, latest streamV3Commit, compactHeaderSize int64) (StorageUsage, error) {
 	headerSize := int64(len(header))
+	var err error
 	usage.HeaderBytes = headerSize
 	active := make(map[usageRange]struct{}, len(entries))
 	activeBytes := int64(0)
@@ -264,10 +290,6 @@ func (Service) StorageUsage(path, password string) (StorageUsage, error) {
 	if !ok {
 		return unknownStorageUsage(usage, errors.New("reclaimable byte size overflows accounting"))
 	}
-	compactHeaderSize := headerSize
-	if !isWrappedStreamV3Header(header) {
-		compactHeaderSize = streamV3WrappedSize
-	}
 	usage.EstimatedCompactedBytes, err = estimateCompactedStreamV3Size(compactHeaderSize, aead, entries, tags)
 	if err != nil {
 		return unknownStorageUsage(usage, err)
@@ -306,11 +328,46 @@ func (Service) StorageUsage(path, password string) (StorageUsage, error) {
 	return usage, nil
 }
 
-func storageUsagePVLT0002(path string, file *os.File, initial os.FileInfo, usage StorageUsage, password string) (StorageUsage, error) {
-	header, aead, entries, tags, err := readStreamIndexFile(file, password)
+// StorageUsage computes current PVLT0003 usage through an already-open session
+// key. It never retains or requests the user's password and is intended for
+// in-session background maintenance.
+func (session *Session) StorageUsage() (StorageUsage, error) {
+	path, header, aead, err := session.compactionKeySnapshot()
+	if err != nil {
+		return StorageUsage{}, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return StorageUsage{}, err
+	}
+	defer file.Close()
+	initial, err := file.Stat()
+	if err != nil {
+		return StorageUsage{}, err
+	}
+	var usage StorageUsage
+	usage.LogicalBytes = initial.Size()
+	usage.AllocatedBytes, usage.AllocatedBytesAvailable = allocatedFileBytes(initial)
+	var magic [8]byte
+	if _, err := file.ReadAt(magic[:], 0); err != nil {
+		return unknownStorageUsage(usage, err)
+	}
+	if string(magic[:]) == streamMagic {
+		currentHeader, entries, tags, err := readStreamV2IndexWithSessionKey(file, header, aead)
+		if err != nil {
+			return unknownStorageUsage(usage, err)
+		}
+		return storageUsagePVLT0002(path, file, initial, usage, currentHeader, aead, entries, tags, streamHeaderSize)
+	}
+	currentHeader, currentAEAD, entries, tags, latest, err := readStreamV3IndexWithSessionKey(file, header, aead)
 	if err != nil {
 		return unknownStorageUsage(usage, err)
 	}
+	return storageUsagePVLT0003(path, file, initial, usage, currentHeader, currentAEAD, entries, tags, latest, int64(len(currentHeader)))
+}
+
+func storageUsagePVLT0002(path string, file *os.File, initial os.FileInfo, usage StorageUsage, header []byte, aead cipher.AEAD, entries []Entry, tags []Tag, compactHeaderSize int64) (StorageUsage, error) {
+	var err error
 	if len(header) != streamHeaderSize {
 		return unknownStorageUsage(usage, errors.New("invalid PVLT0002 header size"))
 	}
@@ -383,7 +440,7 @@ func storageUsagePVLT0002(path string, file *os.File, initial os.FileInfo, usage
 	if !usage.AccountingComplete {
 		usage.UnknownReason = "PVLT0002 data region contains unclassified byte ranges"
 	}
-	usage.EstimatedCompactedBytes, err = estimateCompactedStreamV3Size(streamV3WrappedSize, aead, entries, tags)
+	usage.EstimatedCompactedBytes, err = estimateCompactedStreamV3Size(compactHeaderSize, aead, entries, tags)
 	if err != nil {
 		return unknownStorageUsage(usage, err)
 	}
