@@ -7,10 +7,11 @@
   "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
   "branch": "codex/storage-hardening-automatic-compaction",
   "implementation_head_sha": "cce79e6752ba0c2147c6c89431ca622618f54cd3",
-  "verification_commit_sha": "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0",
+  "verification_commit_sha": "c9f3647c8884573abf7587586c93b20d174da160",
   "verification_commits": [
     "e8f2d6e507e932e086d845786674b0b54097ef4b",
-    "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0"
+    "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0",
+    "c9f3647c8884573abf7587586c93b20d174da160"
   ],
   "implementation_commits": [
     "06d0d71 feat(vault): harden compaction and recovery",
@@ -42,6 +43,7 @@
     "go_test_race_all_timeout_30m": "PASS_FULL_MAKE_RACE_VAULT_683_341S",
     "make_check": "PASS_WITH_PUBLICATION_WRITER_ORDER_AND_MULTI_PROCESS_STRESS",
     "make_race": "PASS_WITH_TEST_TIMEOUT_30M",
+    "test_timeout_default": "30M",
     "make_fuzz": "PASS_BOUNDED_30S_PER_TARGET",
     "make_bench": "PASS_LIMITED_MICROBENCHMARK",
     "make_crash_test": "PASS_SELECTED_PROCESS_EXIT_MATRIX",
@@ -64,7 +66,7 @@
     "independent_cryptographic_audit": "NOT_RUN"
   },
   "known_gates": [
-    "Native UI functional scenarios require a responsive UI automation surface; after macOS unlock CUA still timed out binding the stale Library window.",
+    "Native UI functional scenarios require a responsive UI automation surface; macOS is unlocked but the Library app remains running and CUA still times out binding its window.",
     "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
     "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
     "100 GiB compaction was skipped because it needs about 300 GiB plus headroom; 46–47 GiB was free.",
