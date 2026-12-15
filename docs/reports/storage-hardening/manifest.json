@@ -67,14 +67,14 @@
     "native_ui_functional_storage_and_compaction": "NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
     "windows_runtime": "NOT_RUN",
     "intel_mac_runtime": "NOT_RUN",
-    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_NOT_RUN",
+    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_BLOCKED_300_GIB_NEEDED_18_GIB_FREE",
     "independent_cryptographic_audit": "NOT_RUN"
   },
   "known_gates": [
     "Native UI functional scenarios require a responsive UI automation surface; macOS is unlocked but the Library app remains running and CUA still times out binding its window.",
     "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
     "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
-    "100 GiB compaction was skipped because it needs about 300 GiB plus headroom; 46–47 GiB was free.",
+    "100 GiB compaction needs about 300 GiB plus headroom; 46–47 GiB was free during the earlier benchmark session and 18 GiB is free now.",
     "The race suite passed locally. Physical disk-full behavior, power-loss, storage hardware failure, and independent cryptographic review remain outside this run."
   ],
   "remote_actions": "none: no CI/CD, push, merge, or release"

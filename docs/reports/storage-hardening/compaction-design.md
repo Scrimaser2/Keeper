@@ -1,6 +1,6 @@
 # Compaction design
 
-Status: **safe compaction and automatic scheduling implemented; full-suite tests PASS; platform durability and large-container behavior remain unverified**.
+Status: **safe compaction and automatic scheduling implemented; full-suite tests PASS; 1 GiB and 10 GiB compaction benchmarks PASS; platform durability and 100 GiB behavior remain unverified**.
 
 ## Responsibilities
 
@@ -14,7 +14,7 @@ Status: **safe compaction and automatic scheduling implemented; full-suite tests
 
 The lock spans snapshot reading, copy, verification, and publication. This avoids a stale snapshot overwriting writes but blocks cooperating writers for the entire compaction duration. The duration on production-sized containers has not been measured. A small operation queue avoids goroutine accumulation. Change notifications coalesce. Critical library mutations cancel automatic compaction and are tracked so closing the library waits for their goroutines. The scheduler retries cross-process lock contention only within the configured limit.
 
-Existing readers retain the snapshot associated with their open file handle on tested local behavior. Compaction reads the latest committed generation after acquiring the lock. The session compactor checks that the opened DEK still matches the source; a password rewrap remains compatible, while DEK rotation is rejected. Cross-process lock exclusion is verified with a separate lock-holder process; full simultaneous-compaction stress and platform-specific open-handle guarantees remain to be tested.
+Existing readers retain the snapshot associated with their open file handle on tested local behavior. Compaction reads the latest committed generation after acquiring the lock. The session compactor checks that the opened DEK still matches the source; a password rewrap remains compatible, while DEK rotation is rejected. Cross-process lock exclusion is verified with a separate lock-holder process; three processes also completed four session-based compaction rounds each against the same container. Platform-specific open-handle guarantees and exhaustive operation combinations remain untested.
 
 ## Temporary files and recovery
 
@@ -22,4 +22,4 @@ Compaction candidates use mode 0600 and collection-path-specific names. After ac
 
 ## Measured and unverified behavior
 
-Focused and full local tests verify accounting, disk-space preflight, cancellation/progress, payload verification, session snapshots, scheduler debounce/locking/backoff, and selected publication/crash boundaries. UI verification and post-optimization benchmark results are tracked separately in `ui-verification.md` and `benchmark-results.md`. No 1/10/100 GiB compaction throughput, peak RSS, write amplification, or long-lock duration is claimed yet.
+Focused and full local tests verify accounting, disk-space preflight, cancellation/progress, payload verification, session snapshots, scheduler debounce/locking/backoff, and selected publication/crash boundaries. The large-container benchmarks measured 1 GiB and 10 GiB compaction throughput, reclaimed bytes, compacted-file ratio, and sampled Go heap; results are in `benchmark-results.md`. UI verification and unmeasured process RSS, device I/O, and long-lock duration remain open. The 100 GiB workload has not run.
