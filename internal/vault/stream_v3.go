@@ -1274,6 +1274,10 @@ func compactStreamV3Snapshot(path string, source *os.File, sourceInfo os.FileInf
 			return err
 		}
 		section := io.NewSectionReader(source, entry.Offset, entryBytes)
+		if copyErr := injectFaultErrorPoint("compaction.payload-copy"); copyErr != nil {
+			_ = temp.Close()
+			return fmt.Errorf("copy item %q during compaction: %w", entry.Name, copyErr)
+		}
 		copyErr := copyEncryptedRecordWithContext(ctx, temp, section, entryBytes, func(written int64) error {
 			copiedBytes += written
 			if options.MaxBytesPerSecond > 0 {
@@ -1377,6 +1381,10 @@ func compactStreamV3Snapshot(path string, source *os.File, sourceInfo os.FileInf
 		_ = temp.Close()
 		return err
 	}
+	if err := injectFaultErrorPoint("compaction.candidate-sync"); err != nil {
+		_ = temp.Close()
+		return err
+	}
 	if err := temp.Sync(); err != nil {
 		_ = temp.Close()
 		return err
@@ -1393,10 +1401,16 @@ func compactStreamV3Snapshot(path string, source *os.File, sourceInfo os.FileInf
 	}
 	notifyCompactionProgress(options, CompactionStagePublishing, encryptedTotal, encryptedTotal, false)
 	reachFaultInjectionPoint("compaction.before-rename")
+	if err := injectFaultErrorPoint("compaction.rename"); err != nil {
+		return err
+	}
 	if err := os.Rename(tempPath, path); err != nil {
 		return err
 	}
 	reachFaultInjectionPoint("compaction.after-rename")
+	if err := injectFaultErrorPoint("compaction.directory-sync"); err != nil {
+		return fmt.Errorf("container was replaced but its directory could not be synchronized: %w", err)
+	}
 	if err := syncDirectory(path); err != nil {
 		return fmt.Errorf("container was replaced but its directory could not be synchronized: %w", err)
 	}

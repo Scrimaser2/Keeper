@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,125 @@ import (
 	"strings"
 	"testing"
 )
+
+type shortWriteTestWriter struct{}
+
+func (shortWriteTestWriter) Write(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, nil
+	}
+	return len(data) - 1, nil
+}
+
+func TestCopyEncryptedRecordRejectsShortWrite(t *testing.T) {
+	input := bytes.NewReader([]byte("ciphertext-block"))
+	err := copyEncryptedRecordWithContext(context.Background(), shortWriteTestWriter{}, input, int64(input.Len()), nil)
+	if !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("expected io.ErrShortWrite, got %v", err)
+	}
+}
+
+func TestCompactionFilesystemFailureBoundaries(t *testing.T) {
+	tests := []struct {
+		name      string
+		point     string
+		published bool
+	}{
+		{name: "payload copy error", point: "compaction.payload-copy"},
+		{name: "candidate sync", point: "compaction.candidate-sync"},
+		{name: "atomic rename", point: "compaction.rename"},
+		{name: "directory sync after rename", point: "compaction.directory-sync", published: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := createCompactionFailureFixture(t)
+			if err := (Service{}).Delete(path, testPassword, "file.bin"); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			injected := errors.New("injected " + test.point + " failure")
+			hook := func(actual string) error {
+				if actual == test.point {
+					return injected
+				}
+				return nil
+			}
+			previous := faultInjectionErrorHook.Swap(&hook)
+			t.Cleanup(func() { faultInjectionErrorHook.Store(previous) })
+
+			if err := (Service{}).Compact(path, testPassword); !errors.Is(err, injected) {
+				t.Fatalf("compaction did not return the injected boundary error: %v", err)
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if unchanged := bytes.Equal(before, after); unchanged == test.published {
+				t.Fatalf("publication state mismatch: published=%t source-unchanged=%t", test.published, unchanged)
+			}
+			leftovers, err := filepath.Glob(filepath.Join(filepath.Dir(path), ".vault-v3-compact-*"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(leftovers) != 0 {
+				t.Fatalf("failure left compaction candidates behind: %v", leftovers)
+			}
+			if err := (Service{}).Verify(path, testPassword); err != nil {
+				t.Fatalf("container is not valid after %s failure: %v", test.name, err)
+			}
+			session, err := (Service{}).OpenSession(path, testPassword)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			items := session.Items()
+			if len(items) != 1 || items[0].Name != "keep.bin" {
+				t.Fatalf("compaction lost or resurrected entries after %s failure: %+v", test.name, items)
+			}
+			reader, err := session.Open("keep.bin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, readErr := io.ReadAll(reader)
+			closeErr := reader.Close()
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if closeErr != nil {
+				t.Fatal(closeErr)
+			}
+			if !bytes.Equal(got, []byte("surviving-source-data")) {
+				t.Fatalf("surviving payload changed after %s failure", test.name)
+			}
+		})
+	}
+}
+
+func createCompactionFailureFixture(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	source := filepath.Join(root, "source")
+	destination := filepath.Join(root, "container")
+	if err := os.Mkdir(source, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"keep.bin": []byte("surviving-source-data"),
+		"file.bin": []byte("payload-to-delete"),
+	} {
+		if err := os.WriteFile(filepath.Join(source, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := (Service{}).Create(CreateOptions{Source: source, Destination: destination, Key: testPassword}); err != nil {
+		t.Fatal(err)
+	}
+	return filepath.Join(destination, archiveName)
+}
 
 const (
 	faultPointEnv  = "KEEPER_STORAGE_FAULT_POINT"
