@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/canvas"
@@ -42,37 +44,63 @@ type libraryItem struct {
 }
 
 type Library struct {
-	window           fyne.Window
-	storage          LibraryStorage
-	mediaViewer      media.Viewer
-	collection       string
-	keyValue         string
-	session          *vault.Session
-	items            []libraryItem
-	visible          []libraryItem
-	selected         map[string]bool
-	category         string
-	extension        string
-	query            string
-	accessCode       *widget.Entry
-	status           *widget.Label
-	selectedCount    *widget.Label
-	categorySelect   *widget.Select
-	extensionSelect  *widget.Select
-	searchEntry      *widget.Entry
-	fileLabel        *widget.Label
-	gallery          *widget.GridWrap
-	emptyState       *fyne.Container
-	emptyLabel       *widget.Label
-	form             *fyne.Container
-	tagManager       *tagManager
-	thumbs           *thumbnailCache
-	thumbnailLoader  *thumbnailLoader
-	lastVisible      int
-	previewReported  map[string]bool
-	previewLoaded    int
-	previewFailed    int
-	previewLastError string
+	window              fyne.Window
+	storage             LibraryStorage
+	mediaViewer         media.Viewer
+	collection          string
+	keyValue            string
+	session             *vault.Session
+	items               []libraryItem
+	visible             []libraryItem
+	selected            map[string]bool
+	category            string
+	extension           string
+	query               string
+	accessCode          *widget.Entry
+	status              *widget.Label
+	selectedCount       *widget.Label
+	categorySelect      *widget.Select
+	extensionSelect     *widget.Select
+	searchEntry         *widget.Entry
+	fileLabel           *widget.Label
+	openButton          *widget.Button
+	chooseButton        *widget.Button
+	gallery             *widget.GridWrap
+	emptyState          *fyne.Container
+	emptyLabel          *widget.Label
+	form                *fyne.Container
+	tagManager          *tagManager
+	thumbs              *thumbnailCache
+	thumbnailLoader     *thumbnailLoader
+	lastVisible         int
+	previewReported     map[string]bool
+	previewLoaded       int
+	previewFailed       int
+	previewLastError    string
+	preferences         fyne.Preferences
+	compactionPrefs     vault.AutomaticCompactionSettings
+	autoCompactor       *vault.AutomaticCompactor
+	storageUsage        *widget.Label
+	compactionStatus    *widget.Label
+	lastOperationStatus *widget.Label
+	compactionProgress  *widget.ProgressBar
+	progressLabel       *widget.Label
+	compactButton       *widget.Button
+	cancelButton        *widget.Button
+	autoEnabled         *widget.Check
+	settingsButton      *widget.Button
+	compactionActive    bool
+	deleteInProgress    bool
+	deleteOperationID   uint64
+	manualCancel        context.CancelFunc
+	manualDone          chan struct{}
+	manualRelease       func()
+	statusEvents        chan libraryCompactionEvent
+	statusStop          chan struct{}
+	statusDone          chan struct{}
+	statusOnce          sync.Once
+	operationWG         sync.WaitGroup
+	suppressPrefs       bool
 }
 
 func NewLibrary(window fyne.Window, storage LibraryStorage, mediaViewer media.Viewer) *Library {
@@ -87,13 +115,40 @@ func NewLibrary(window fyne.Window, storage LibraryStorage, mediaViewer media.Vi
 	}
 }
 
+func (l *Library) SetPreferences(preferences fyne.Preferences) {
+	l.preferences = preferences
+}
+
 func (l *Library) Build() fyne.CanvasObject {
+	l.startCompactionStatusWorker()
 	l.status = widget.NewLabel("Выберите файл хранилища")
 	l.status.Wrapping = fyne.TextWrapWord
 	l.selectedCount = widget.NewLabel("Выбрано: 0")
 	l.accessCode = widget.NewPasswordEntry()
 	l.accessCode.SetPlaceHolder("Ключ доступа")
 	l.fileLabel = widget.NewLabel("Файл не выбран")
+	l.storageUsage = widget.NewLabel("Откройте хранилище, чтобы увидеть занятое и освобождаемое место")
+	l.storageUsage.Wrapping = fyne.TextWrapWord
+	l.compactionStatus = widget.NewLabel("")
+	l.compactionStatus.Wrapping = fyne.TextWrapWord
+	l.lastOperationStatus = widget.NewLabel("")
+	l.lastOperationStatus.Wrapping = fyne.TextWrapWord
+	l.compactionProgress = widget.NewProgressBar()
+	l.compactionProgress.Hide()
+	l.progressLabel = widget.NewLabel("")
+	l.progressLabel.Wrapping = fyne.TextWrapWord
+	l.cancelButton = widget.NewButton("Отменить", l.cancelCompaction)
+	l.cancelButton.Disable()
+	l.compactButton = widget.NewButton("Уплотнить сейчас", l.compactNow)
+	l.autoEnabled = widget.NewCheck("Автоматически уплотнять после простоя", l.toggleAutomaticCompaction)
+	l.settingsButton = widget.NewButton("Параметры", l.openCompactionSettings)
+	storagePanel := container.NewVBox(
+		widget.NewSeparator(),
+		widget.NewLabelWithStyle("Пространство хранилища", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		l.storageUsage,
+		container.NewHBox(l.compactButton, l.autoEnabled, l.settingsButton, l.cancelButton),
+		l.compactionProgress, l.progressLabel, l.compactionStatus, l.lastOperationStatus,
+	)
 	l.searchEntry = widget.NewEntry()
 	l.searchEntry.SetPlaceHolder("Поиск по имени или метке")
 	l.searchEntry.OnChanged = func(value string) {
@@ -119,14 +174,15 @@ func (l *Library) Build() fyne.CanvasObject {
 	l.categorySelect.Disable()
 	l.extensionSelect.Disable()
 
-	chooseFile := widget.NewButtonWithIcon("Выбрать файл", theme.FolderOpenIcon(), l.chooseCollection)
-	openCollection := widget.NewButtonWithIcon("Открыть хранилище", theme.FolderOpenIcon(), l.openCollection)
+	l.chooseButton = widget.NewButtonWithIcon("Выбрать файл", theme.FolderOpenIcon(), l.chooseCollection)
+	l.openButton = widget.NewButtonWithIcon("Открыть хранилище", theme.FolderOpenIcon(), l.openCollection)
 	l.form = container.NewVBox(
 		widget.NewLabelWithStyle("Библиотека", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		widget.NewLabel("Файл хранилища"),
-		container.NewHBox(chooseFile, l.fileLabel),
+		container.NewHBox(l.chooseButton, l.fileLabel),
 		l.accessCode,
-		openCollection,
+		l.openButton,
+		storagePanel,
 		l.searchEntry,
 		container.NewHBox(widget.NewLabel("Категория"), l.categorySelect, widget.NewLabel("Формат"), l.extensionSelect),
 		widget.NewLabel("Двойной щелчок — открыть · правый щелчок — действия"),
@@ -143,6 +199,10 @@ func (l *Library) BuildTags() fyne.CanvasObject {
 
 func (l *Library) chooseCollection() {
 	l.lock()
+	if l.deleteInProgress || l.compactionActive {
+		l.status.SetText("Дождитесь завершения операции перед сменой хранилища")
+		return
+	}
 	dialog.ShowFileOpen(func(reader fyne.URIReadCloser, err error) {
 		if err != nil {
 			l.status.SetText("Не удалось выбрать файл: " + err.Error())
@@ -160,6 +220,10 @@ func (l *Library) chooseCollection() {
 
 func (l *Library) openCollection() {
 	l.lock()
+	if l.compactionActive || l.deleteInProgress {
+		l.status.SetText("Дождитесь завершения операции перед сменой хранилища")
+		return
+	}
 	if l.collection == "" {
 		l.status.SetText("Сначала выберите файл хранилища")
 		return
@@ -184,7 +248,28 @@ func (l *Library) openCollection() {
 }
 
 func (l *Library) installSession(session *vault.Session) {
+	if l.session != nil && l.session != session {
+		if l.thumbnailLoader != nil {
+			l.thumbnailLoader.close()
+			l.thumbnailLoader = nil
+		}
+		_ = l.session.Close()
+	}
 	l.session = session
+	if l.autoCompactor != nil {
+		l.autoCompactor.SetSession(session)
+	} else {
+		l.compactionPrefs = loadAutomaticCompactionSettings(l.preferences, session.Path())
+		l.autoCompactor = vault.NewAutomaticCompactor(session, l.compactionPrefs, l.queueCompactionStatus)
+	}
+	if l.lastOperationStatus != nil {
+		if previous := loadLastCompactionResult(l.preferences, session.Path()); previous != "" {
+			l.lastOperationStatus.SetText("Последняя операция: " + previous)
+		} else {
+			l.lastOperationStatus.SetText("")
+		}
+	}
+	l.updateCompactionControls()
 	entries := session.Items()
 	l.items = make([]libraryItem, 0, len(entries))
 	for _, entry := range entries {
@@ -301,6 +386,23 @@ func decodeWithNativeImageIO(session *vault.Session, name string, maxSize fyne.S
 }
 
 func (l *Library) lock() {
+	if l.manualCancel != nil {
+		l.manualCancel()
+		if l.manualDone != nil {
+			<-l.manualDone
+		}
+		l.manualCancel = nil
+		l.manualDone = nil
+	}
+	if l.manualRelease != nil {
+		l.manualRelease()
+		l.manualRelease = nil
+	}
+	l.operationWG.Wait()
+	if l.autoCompactor != nil {
+		l.autoCompactor.Close()
+		l.autoCompactor = nil
+	}
 	if l.thumbnailLoader != nil {
 		l.thumbnailLoader.close()
 		l.thumbnailLoader = nil
@@ -342,6 +444,38 @@ func (l *Library) lock() {
 	}
 	if l.form != nil {
 		l.form.Refresh()
+	}
+	l.updateCompactionControls()
+}
+
+func (l *Library) Close() {
+	if l.manualCancel != nil {
+		l.manualCancel()
+		if l.manualDone != nil {
+			<-l.manualDone
+		}
+		l.manualCancel = nil
+		l.manualDone = nil
+	}
+	if l.manualRelease != nil {
+		l.manualRelease()
+		l.manualRelease = nil
+	}
+	if l.autoCompactor != nil {
+		l.autoCompactor.Close()
+		l.autoCompactor = nil
+	}
+	if l.thumbnailLoader != nil {
+		l.thumbnailLoader.close()
+		l.thumbnailLoader = nil
+	}
+	if l.session != nil {
+		_ = l.session.Close()
+		l.session = nil
+	}
+	if l.statusStop != nil {
+		l.statusOnce.Do(func() { close(l.statusStop) })
+		<-l.statusDone
 	}
 }
 
@@ -537,7 +671,7 @@ func (l *Library) openPhoto(name string) {
 	if l.thumbs != nil {
 		l.thumbs.clear()
 	}
-	showPhoto(l.window, photos, indexOf(photos, name), l.loadFullPhoto, l.deleteItem, func() {
+	showPhoto(l.window, photos, indexOf(photos, name), l.loadFullPhoto, l.deleteItemAsync, func() {
 		if l.thumbnailLoader != nil {
 			l.thumbnailLoader.resume()
 		}
@@ -551,6 +685,9 @@ func (l *Library) reloadSession() error {
 	}
 	if l.thumbnailLoader != nil {
 		l.thumbnailLoader.close()
+	}
+	if l.autoCompactor != nil {
+		l.autoCompactor.SetSession(nil)
 	}
 	if l.session != nil {
 		_ = l.session.Close()
@@ -576,28 +713,106 @@ func (l *Library) reloadSession() error {
 	return nil
 }
 
-func (l *Library) deleteItem(name string) error {
-	if err := l.storage.Delete(l.collection, l.keyValue, name); err != nil {
-		return err
+func (l *Library) refreshAfterSecurityChange(path, password string) {
+	if l.session == nil || filepath.Clean(l.session.Path()) != filepath.Clean(path) {
+		return
 	}
-	delete(l.selected, name)
+	if password != "" {
+		l.keyValue = password
+		if l.accessCode != nil {
+			l.accessCode.SetText(password)
+		}
+	}
 	if err := l.reloadSession(); err != nil {
-		return err
+		l.compactionStatus.SetText("Не удалось обновить хранилище после операции: " + err.Error())
 	}
-	l.selectedCount.SetText(fmt.Sprintf("Выбрано: %d", len(l.selected)))
-	l.render()
-	if len(l.items) == 0 {
-		l.status.SetText("Элемент удалён. Хранилище пусто.")
-	} else {
-		l.status.SetText(fmt.Sprintf("Элемент удалён. Осталось: %d", len(l.items)))
-	}
-	return nil
 }
 
 func (l *Library) confirmDelete(name string) {
-	if err := l.deleteItem(name); err != nil {
-		dialog.ShowError(err, l.window)
+	l.deleteItemAsync(name, func(err error) {
+		if err != nil {
+			dialog.ShowError(err, l.window)
+		}
+	})
+}
+
+func (l *Library) deleteItemAsync(name string, complete func(error)) {
+	if l.deleteInProgress {
+		if complete != nil {
+			complete(fmt.Errorf("another storage operation is already running"))
+		}
+		return
 	}
+	if l.session == nil || l.collection == "" {
+		if complete != nil {
+			complete(fmt.Errorf("collection is closed"))
+		}
+		return
+	}
+	if l.compactionActive {
+		if complete != nil {
+			complete(fmt.Errorf("wait for compaction to finish before deleting an item"))
+		}
+		return
+	}
+
+	path, password, session := l.collection, l.keyValue, l.session
+	l.deleteOperationID++
+	operationID := l.deleteOperationID
+	l.deleteInProgress = true
+	l.updateCompactionControls()
+	l.status.SetText("Удаляю запись из индекса…")
+	release := l.beginCriticalOperationFor(path)
+	go func() {
+		err := l.storage.Delete(path, password, name)
+		var nextSession *vault.Session
+		if err == nil {
+			nextSession, err = l.storage.OpenSession(path, password)
+		}
+		release()
+		fyne.Do(func() {
+			if l.deleteOperationID != operationID {
+				if nextSession != nil {
+					_ = nextSession.Close()
+				}
+				return
+			}
+			l.deleteInProgress = false
+			if l.session != session || filepath.Clean(l.collection) != filepath.Clean(path) {
+				if nextSession != nil {
+					_ = nextSession.Close()
+				}
+				l.updateCompactionControls()
+				if complete != nil {
+					complete(fmt.Errorf("the active collection changed before deletion completed"))
+				}
+				return
+			}
+			if err != nil {
+				l.updateCompactionControls()
+				l.status.SetText("Не удалось удалить элемент: " + err.Error())
+				if complete != nil {
+					complete(err)
+				}
+				return
+			}
+			if l.thumbnailLoader != nil {
+				l.thumbnailLoader.close()
+				l.thumbnailLoader = nil
+			}
+			delete(l.selected, name)
+			l.installSession(nextSession)
+			l.render()
+			l.status.SetText(fmt.Sprintf("Элемент удалён логически. Физическое место освободится после уплотнения. Осталось: %d", len(l.items)))
+			l.updateCompactionControls()
+			if l.autoCompactor != nil {
+				l.autoCompactor.NotifyChange()
+			}
+			if complete != nil {
+				complete(nil)
+			}
+		})
+	}()
 }
 
 func (l *Library) openItem(item libraryItem) {
