@@ -1,11 +1,17 @@
 {
   "goal": "Keeper storage hardening and automatic compaction",
   "status": "in_progress",
-  "audit_date": "2026-12-11",
+  "updated": "2026-12-15",
   "repository": "Scrimaser2/Keeper",
   "base_ref": "origin/main",
   "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
   "branch": "codex/storage-hardening-automatic-compaction",
+  "implementation_head_sha": "92a939a6fa02a22b2f2df4c43c79444cc06a1e46",
+  "implementation_commits": [
+    "06d0d71 feat(vault): harden compaction and recovery",
+    "4926574 feat(ui): add storage and compaction controls",
+    "92a939a chore: add local storage verification workflows"
+  ],
   "reports": [
     "architecture-audit.md",
     "threat-model.md",
@@ -20,21 +26,40 @@
   ],
   "adr": [
     "adr/0001-preserve-pvlt0003-append-log.md",
-    "adr/0002-locking-and-publishing-compaction.md"
+    "adr/0002-locking-and-publishing-compaction.md",
+    "adr/0003-cryptographic-erasure.md"
   ],
   "evidence": {
-    "go_test_all_baseline": "PASS",
-    "go_test_all_changed_before_final_reserve_guard": "PASS",
-    "go_test_all_final": "NOT_RUN",
-    "go_test_race_all": "PASS",
-    "go_vet_all": "PASS",
+    "delete_compaction_reproduction": "PASS",
+    "storage_accounting_and_manual_compaction": "PASS_LOCAL_TESTS",
+    "go_test_all": "PASS",
+    "go_test_race_all_timeout_30m": "PASS",
+    "make_check": "PASS",
+    "make_fuzz": "PASS_BOUNDED_30S_PER_TARGET",
     "make_bench": "PASS_LIMITED_MICROBENCHMARK",
-    "storage_usage_focused": "PASS",
-    "safe_compaction_focused": "PASS",
-    "go_fuzz": "NOT_RUN",
-    "app_build": "NOT_RUN",
-    "ui_runtime": "NOT_RUN",
-    "fault_injection": "NOT_RUN",
-    "post_change_benchmarks": "NOT_RUN"
-  }
+    "make_crash_test": "PASS_SELECTED_PROCESS_EXIT_MATRIX",
+    "make_load_test": "PASS_1000_FILES_CONSTRAINED",
+    "make_security": "PASS_LOCAL_ONLY_VULNERABILITY_DATABASE_NOT_RUN",
+    "macos_universal_build": "PASS_ADHOC_SIGNED",
+    "windows_vault_media_cross_compile": "PASS",
+    "windows_full_application_cross_compile": "BLOCKED_GO_GL_BUILD_CONSTRAINTS",
+    "compaction_1gib": "PASS_3_SAMPLES",
+    "compaction_10gib": "PASS_3_SAMPLES_PLUS_500MIB_GOMEMLIMIT_RUN",
+    "storage_usage_100k_files": "PASS_GOMEMLIMIT_500MIB",
+    "cross_process_compaction_lock_test": "PASS_NORMAL_AND_TARGETED_RACE",
+    "native_ui_visual_smoke": "PASS",
+    "native_ui_functional_storage_and_compaction": "NOT_RUN_CHOOSER_TIMED_OUT_ENUMERATING_PRIVATE_TMP",
+    "windows_runtime": "NOT_RUN",
+    "intel_mac_runtime": "NOT_RUN",
+    "large_scale_1_10_100_gib": "NOT_RUN",
+    "independent_cryptographic_audit": "NOT_RUN"
+  },
+  "known_gates": [
+    "Native UI functional scenarios require a responsive UI automation surface.",
+    "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
+    "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
+    "100 GiB compaction was skipped because it needs about 300 GiB plus headroom; 46–47 GiB was free.",
+    "The race suite passed locally, but power-loss, storage hardware failure, and independent cryptographic review remain outside this run."
+  ],
+  "remote_actions": "none: no CI/CD, push, merge, or release"
 }

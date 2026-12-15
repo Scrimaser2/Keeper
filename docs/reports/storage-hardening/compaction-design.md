@@ -1,42 +1,25 @@
 # Compaction design
 
-Status: **manual safe-compaction hardening implemented; focused tests PASS; crash-injection and automatic scheduling remain open**.
+Status: **safe compaction and automatic scheduling implemented; full-suite tests PASS; platform durability and large-container behavior remain unverified**.
 
-## Existing behavior
+## Responsibilities
 
-`Service.Compact` takes the collection's exclusive cross-process lock for the full operation. `compactStreamV3` opens the source, reads the current index, creates a sibling temporary file (`os.CreateTemp`, mode 0600), copies and authenticates each live encrypted record, writes a fresh checkpoint, syncs through the final commit seal, closes the files, then atomically renames the candidate over the collection. A failure before rename leaves the original path untouched; ordinary error paths remove the temp file. Existing file handles continue to refer to the old inode/snapshot on supported platform semantics.
+- `Service.StorageUsage` accounts committed and uncommitted ranges, unique live records, index history, and filesystem allocation where available. Incomplete accounting is a hard blocker.
+- `EvaluateAutomaticCompaction` is a pure policy function. Its defaults match the requested 100 MiB reclaim, 20% normal and 50% priority fragmentation, 30-second idle debounce, 10-minute cooldown, and automatic mode enabled. Empty containers and containers up to 64 MiB use a separate 1 MiB reclaim rule. These thresholds remain provisional: available measurements do not establish that they are optimal.
+- `AutomaticCompactor` owns one bounded worker and a one-element coalescing change queue per open library. It waits for idle, respects critical operations and session replacement, uses a nonblocking cross-process lock, limits I/O to 32 MiB/s by default, and retries at most three transient failures with bounded exponential delay. It retains an opened session's key context, not a password. Close waits for active operations.
+- `CompactWithOptions` and the session variant hold the exclusive collection lock for the full operation. They preflight candidate space plus a 1 MiB reserve, recheck free space while writing, use bounded encrypted-record buffers, authenticate copied payloads and candidate metadata, compare the source snapshot, sync the candidate, atomically rename, sync the parent directory on Unix, and reopen/validate the published file. Cancellation stops before publication. At publication, the operation is no longer cancellable.
+- The UI displays storage accounting, automatic state/reason, progress based on bytes and verification stages, cancellation, per-container preferences, and the last result. Manual and automatic operations have distinct contexts; repeated manual starts are prevented.
 
-The current implementation adds exact accounting preflight, a 1 MiB bounded reserve, repeated free-space checks, byte progress, cancellation during copy/verification, and a non-cancellable publication stage. It copies bounded encrypted-record chunks, authenticates every candidate payload, compares candidate metadata with the source snapshot, syncs the candidate, checks the source generation, atomically renames, syncs the parent directory on Unix, and reopens/validates the published result. Temporary candidates are mode 0600 and are removed on ordinary error/cancellation paths. Windows currently has no directory fsync implementation in this package; do not claim parent-directory durability there.
+## Concurrency and lifecycle
 
-The lock still covers the full operation. A source-size/modtime/inode recheck under the cooperative cross-process lock prevents publication over an observed changed snapshot, but systematic hostile external replacement and power-loss behavior are not established. No startup cleanup scans for abandoned temp files yet, because safe ownership/age detection is still unresolved.
+The lock spans snapshot reading, copy, verification, and publication. This avoids a stale snapshot overwriting writes but blocks cooperating writers for the entire compaction duration. The duration on production-sized containers has not been measured. A small operation queue avoids goroutine accumulation. Change notifications coalesce. Critical library mutations cancel automatic compaction and are tracked so closing the library waits for their goroutines. The scheduler retries cross-process lock contention only within the configured limit.
 
-## Target responsibilities
+Existing readers retain the snapshot associated with their open file handle on tested local behavior. Compaction reads the latest committed generation after acquiring the lock. The session compactor checks that the opened DEK still matches the source; a password rewrap remains compatible, while DEK rotation is rejected. Cross-process lock exclusion is verified with a separate lock-holder process; full simultaneous-compaction stress and platform-specific open-handle guarantees remain to be tested.
 
-1. `StorageUsage`: read bounded metadata and produce accounted ranges plus explicit unknown bytes.
-2. `CompactionPolicy`: pure decision function over usage, settings, last-run time, idle state, and blockers.
-3. `CompactionScheduler`: one bounded worker per active container, debounce/cooldown, bounded retries for transient errors, lifecycle cancellation. **Not implemented.**
-4. `Compactor`: snapshot, space preflight, copy live records, validate candidate, sync, revalidate generation, publish atomically, sync containing directory where supported, clean temp on failure. **Implemented; crash-fault coverage pending.**
-5. `OperationState`: operation/container IDs, stage, processed bytes, cancellability boundary, wait reason, and terminal result.
-6. UI: display storage and operation state; no compaction policy in GUI callbacks.
+## Temporary files and recovery
 
-## Concurrency choice
+Compaction candidates use mode 0600 and collection-path-specific names. After acquiring the collection lock on open, `OpenSession` removes only regular, non-symlink operation candidates belonging to that exact collection path. Successful publication includes file sync and, on Unix, directory sync. Windows directory sync is a no-op in this package. Process-exit tests cover selected publication points; they do not simulate power loss, partial storage writes, directory-sync errors, or hardware failures.
 
-Keep the current full-duration exclusive lock until an optimistic protocol has a proven generation check and no-lost-update test. Do not stop a user's critical operation to honor the priority threshold. Manual compaction bypasses policy thresholds but not integrity, disk-space, lock, or crypto-context requirements. Reads may keep their current snapshot only where the platform's open-handle contract is tested.
+## Measured and unverified behavior
 
-## Initial policy (configurable)
-
-Use the requested defaults as starting values: reclaimable bytes 100 MiB, regular fragmentation 20%, priority 50%, idle debounce 30 s, auto cooldown 10 min, automatic mode enabled. Add explicit exceptions for small containers and an empty live set. Do not tune from the one baseline microbenchmark. Mark the policy provisional until representative local compaction benchmarks exist.
-
-## Publication boundary
-
-Before rename: all failures must leave the source path and confirmed contents intact and remove the candidate on normal cleanup. At rename: verify candidate structure, active entries, tags, hashes/AEAD, and current generation under the lock. After rename: report success only after required syncs and reopening/validating the published path; ambiguous sync failures require an explicit uncertain/failed result and recovery inspection.
-
-## Unresolved design points
-
-- APFS allocated-size semantics are filesystem-reported and may not equal exclusive physical allocation for clones/snapshots.
-- Cancellation is honored through candidate verification and stops at atomic publication.
-- Recovery policy for abandoned sibling temp files without deleting another live process's file.
-- Retry classification and persistence of auto-compaction settings.
-- Directory fsync currently exists on Unix and is a documented no-op on Windows; power-loss guarantees are unverified.
-
-Focused local tests passing: `TestPVLT0003CompactionDropsDeletedPayload`, `TestCompactionCancellationAndByteProgress`, `TestCompactionFreeSpacePreflight`, `TestCompactionPreservesExistingReadSession`, `TestStorageUsagePVLT0002Compatibility`, and `TestCompactionRejectsDamagedLivePayload`. Run the full suite before accepting this phase. The measured full-lock duration for production-sized containers is NOT RUN.
+Focused and full local tests verify accounting, disk-space preflight, cancellation/progress, payload verification, session snapshots, scheduler debounce/locking/backoff, and selected publication/crash boundaries. UI verification and post-optimization benchmark results are tracked separately in `ui-verification.md` and `benchmark-results.md`. No 1/10/100 GiB compaction throughput, peak RSS, write amplification, or long-lock duration is claimed yet.

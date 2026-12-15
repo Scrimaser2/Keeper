@@ -43,7 +43,7 @@ For PVLT0003, `ReclaimableBytes` is unused committed records + historical metada
 
 ## Required tests
 
-Focused local coverage currently passes for active/deleted payloads, replacement, duplicate import, metadata-only commits, checkpoints, corrupted commit history, uncommitted tail, PVLT0002 compatibility, exact post-compaction size, and the full byte partition. The tests use small temporary fixtures; mass deletion, a physically shared range, Windows allocated-size reporting, and very large index histories are not yet exercised.
+Focused local coverage passes for active/deleted payloads, replacement, duplicate import, metadata-only commits, checkpoints, corrupted commit history, uncommitted tail, PVLT0002 compatibility, exact post-compaction size, and the full byte partition. `BenchmarkStorageUsageFiles` also completed on a 100,000-file/entry container under a 500 MiB Go memory limit. Mass-deletion stress, an actually shared physical range, corrupt-large-history workloads, and Windows allocated-size reporting remain untested.
 
 Reproduce the focused suite with:
 

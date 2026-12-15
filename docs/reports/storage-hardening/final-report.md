@@ -1,29 +1,44 @@
 # Final report — Keeper storage hardening
 
-Status: **IN PROGRESS — Phases 0–2 implemented; Phases 3–8 remain open**.
+Status: **implementation complete; local validation passed for the available scope; functional native UI and 100 GiB/platform verification remain open. No production-ready claim.** Updated 2026-12-15.
 
 ## Confirmed problem
 
-PVLT0003 deletion appends a tombstone/index transaction but leaves the deleted ciphertext in the append-only file. A deterministic local test measured growth from 1,704,461 to 1,704,761 bytes on delete and shrinkage to 338 bytes after empty-container compaction.
+PVLT0003 deletion appends a tombstone/index transaction but leaves deleted ciphertext in the append-only file. A deterministic local test measured growth from 1,704,461 bytes to 1,704,761 after delete, then shrinkage to 338 bytes after empty-container compaction.
 
-## Completed so far
+## Implemented
 
-- Created the requested isolated branch/worktree from fetched `origin/main` at `dead7ba7ae7dae31e628d83fe0dda418ec009425`; the primary checkout remained on `main`.
-- Inspected recent history, storage/service/index code, existing tests, README/PVLT0003 docs, compaction path, locks, UI security form, and media plaintext lifecycle.
-- Added the reproducible deletion/compaction audit test.
-- Captured local test/race/vet and existing microbenchmark baselines.
-- Created this report set, initial threat model, design contract, and acceptance matrix.
-- Added `Service.StorageUsage` for PVLT0002/PVLT0003 with unique physical-range accounting, explicit unknown/damaged bytes, metadata history, uncommitted tails, filesystem allocation reporting where available, and exact candidate-size estimation.
-- Hardened manual compaction with free-space preflight plus 1 MiB reserve, bounded copy, cancellation/progress, payload verification, source-generation recheck, atomic publication, Unix parent-directory sync, and post-publication validation.
-- Added focused accounting, cancellation, insufficient-space, damaged-payload, deletion-reclamation, and open-reader snapshot tests. The changed full suite passed before the last reserve/bounds guard; focused tests and `go vet ./...` passed after that guard.
-- Added initial open-index and 1,000-file accounting microbenchmarks. Their measurements do not establish an improvement or justify policy thresholds.
+- Added exact PVLT0002/PVLT0003 storage accounting, candidate-size estimation, damage/unknown-byte reporting, and byte partition checks.
+- Hardened manual compaction with free-space preflight and reserve, bounded copying, cancellation until publication, progress reporting, candidate payload verification, source-generation validation, atomic rename, Unix directory sync, reopen validation, and stale operation-file cleanup.
+- Added per-session automatic compaction with conservative defaults, debounce, cooldown, lock/resource blockers, bounded retry, I/O limiting, progress/cancel/status, and per-container preferences.
+- Moved long-running create, restore, and security operations off the UI thread; added operation identity and repeated-action guards. Added storage controls and removed the synthetic terminal/operations panel and bundled data.
+- Optimized PVLT0003 delta replay to apply authenticated changes to a single map and sort once. The checkpoint interval remains fixed at 32 commits.
+- Hardened plaintext viewer temp directories and lifecycle with private permissions, unique/exclusive files, ownership/age/symlink checks, startup cleanup, and a per-session lease inherited by the viewer where supported.
+- Added selected process-exit crash/fault tests, local Make targets for checks/fuzz/bench/crash/load, test-space guard, security-pattern scan, threat model, design/audit reports, and ADRs including the decision to defer per-object cryptographic erasure.
 
-## Not yet completed
+## Local verification completed
 
-Automatic compaction scheduler/settings, fault injection, systematic cross-process compaction and crash guarantees, index replay optimization, focused crypto/key-slot remediation, UI integration and real-app verification, complete local validation targets, and final compatibility matrix remain NOT RUN or partial. Windows directory fsync is unavailable in the current implementation; APFS allocation and power-loss guarantees are unverified. No production-readiness or broad security guarantee is claimed.
+- `go test ./...` passed after the final UI changes. `make check` passed, including lint, local security scan, test-space preflight, and a complete non-race test run.
+- `go test -race -timeout=30m ./...` passed all packages (vault 582.980 s). `make fuzz`, `make bench`, `make crash-test`, and `make load-test` also passed with bounded local settings.
+- After adding the cross-process compaction lock test, it passed both a focused ordinary run and a focused race run. Final `make check` also passed with the new test and benchmark harness (vault 214.305 s).
+- `make build` produced a universal `arm64` + `x86_64` macOS app and passed strict ad-hoc code-signature verification.
+- Windows cross-compilation of the storage and media packages passed. The full Fyne application did not cross-compile in this environment because `go-gl/gl` excludes all files for the Windows target; no Windows runtime behavior was tested.
+- Reproducible compaction benchmarks passed at 1 GiB and 10 GiB with three samples each. Median throughput was 57.88 MiB/s and 76.49 MiB/s respectively; all six runs passed post-compaction `Verify`. An additional 10 GiB run passed with `GOMEMLIMIT=500MiB`. Constrained `StorageUsage` workloads passed at 10,000 and 100,000 files under the 500 MiB Go memory limit.
+- The real app launched. The storage panel rendered and the removed synthetic panel was absent. The native file chooser stopped accepting pointer input through CUA, so a real container could not be loaded and UI compaction flows remain unverified. This does not satisfy the UI completion gate.
+- Delta-chain open benchmark samples were about 54% below a single baseline sample, but this comparison is suggestive only. It includes PBKDF2 and is not statistically conclusive. No large-scale compaction benchmark was run.
 
-## Remaining risks and recommended next phase
+## Remaining verification and limitations
 
-Proceed with a bounded automatic scheduler that calls the storage-layer compactor only after eligibility checks, then implement crash/fault coverage and performance/security/UI work. Preserve PVLT0003 compatibility. Do not enable automatic compaction on incomplete/damaged accounting. Keep the existing full-duration blocking lock until an optimistic protocol has a proven no-lost-update contract. Follow the acceptance matrix and update this report only from actual local evidence.
+Functional UI scenarios, 100 GiB compaction, process RSS/device I/O and long-lock measurements, full competing-compaction stress, short-write/fsync/rename/disk-full injection, Windows runtime, Intel Mac runtime, power-loss behavior, and independent cryptographic review remain open. The 100 GiB case would require about 300 GiB plus headroom; only 46–47 GiB was free, so it was skipped. Windows durability was not tested. No adaptive checkpoints, tail locator, Argon2id migration, rollback protection, secure erase guarantee, or per-object key erasure were added. Compaction reclaims current-file space but cannot erase old copies in backups, APFS snapshots, copy-on-write blocks, or SSD wear-leveling areas.
+
+The requested implementation is available on the isolated worktree branch `codex/storage-hardening-automatic-compaction`; the primary checkout remains untouched. No CI/CD, push, merge, or release was performed. Keep the goal open until the native UI functional gate and any required platform/scale acceptance are satisfied.
+
+## Implementation commits
+
+- `06d0d71` — storage engine, scheduler, crash recovery, security, and benchmark harness.
+- `4926574` — storage UI, asynchronous operation guards, and removal of the fake operations panel.
+- `92a939a6fa02a22b2f2df4c43c79444cc06a1e46` — local validation workflows; this is the implementation head SHA before this report-only commit.
+
+No remote operation was performed.
 
 Detailed evidence: [`architecture-audit.md`](architecture-audit.md), [`threat-model.md`](threat-model.md), [`storage-accounting.md`](storage-accounting.md), [`crash-consistency.md`](crash-consistency.md), [`benchmark-baseline.md`](benchmark-baseline.md), [`benchmark-results.md`](benchmark-results.md), [`ui-verification.md`](ui-verification.md), [`acceptance-matrix.md`](acceptance-matrix.md).

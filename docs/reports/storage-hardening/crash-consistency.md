@@ -1,23 +1,29 @@
-# Crash consistency
+# Crash consistency and fault injection
 
-Status: **baseline tests passed; systematic fault injection NOT RUN**.
+Status: **selected process-exit boundaries and cross-process lock exclusion PASS; OS I/O error injection, full competing-compaction stress, and power-loss claims remain NOT RUN**.
 
-## Evidence present at baseline
+## Harness and boundaries covered
 
-- `TestPVLT0003AppendRecoversCommittedSnapshot` covers an incomplete appended tail followed by a later write/reopen.
-- `TestPVLT0003UnsealedFooterIsTreatedAsIncompleteTail` covers an unsealed commit footer.
-- `TestPVLT0003CorruptFooterSignatureIsNotTreatedAsIncompleteTail` covers a damaged complete footer.
-- `TestConcurrentWritesFromProcesses` covers cooperating process writers.
-- `TestSessionKeepsSnapshotAcrossWrite` covers a read session across append/write.
-- `TestCompactionRejectsDamagedLivePayload` ensures corrupted live data blocks replacement.
-- `TestChangePasswordRewrapsDEKWithoutRewritingPayload` and key-rotation tests cover successful operations, not crash points.
+`internal/vault/fault_injection.go` contains a nil-by-default atomic hook. Production code has no environment variable or user setting that activates it; subprocess tests install a hook and exit at deterministic durability boundaries. The harness covers:
 
-The baseline `go test ./...` and `go test -race ./...` both passed. These tests do not establish power-loss, storage-controller, APFS, or hardware-failure guarantees.
+- Append: payload block, payload write, index write/sync, footer write/sync, and seal write/sync.
+- Password rewrap: new slot write/sync and old slot clear/clear sync. Each point verifies old/new password acceptance according to whether the new slot was durably synced.
+- Compaction and DEK rotation: candidate sync, before/after atomic rename, parent-directory sync, and compaction temp cleanup.
+- PVLT0002 and direct-key PVLT0003 migration: candidate sync, before/after rename, and parent-directory sync.
+- Reopen after child process termination, content/hash/tag checks, and continued writes for recovered containers.
+- Reopen cleanup of abandoned operation candidates under the collection lock.
+- A separate-process lock-holder test confirms that another process attempting session compaction receives `ErrCollectionBusy`; after release, compaction and full `Verify` succeed.
 
-## Missing fault points
+Reproduce the process-exit matrix with:
 
-No test process currently terminates at each block/index/footer/seal write, sync, key-slot write/clear, migration, temp validation, atomic rename, parent-directory sync, or temp cleanup boundary. Disk-full, partial-write, permission, and `fsync` errors are not injected systematically. No key-slot crash matrix checks accepted passwords before/after each sync.
+```sh
+make crash-test
+```
 
-## Required invariant and planned harness
+The final `make check` passed the full non-race suite. The full `go test -race -timeout=30m ./...` suite passed; the added cross-process lock test also passed a targeted race run. The local suite does not yet run two processes that both attempt full compaction work concurrently.
 
-For each injected process-termination point, reopening must yield either the last confirmed state or a completely validated new state; it must never silently lose acknowledged data. Build subprocess tests with deterministic named fault points that are test-only or injected through narrow filesystem operations. Verify source hashes, tags, old/new password behavior, temp cleanup, and post-reopen continued writes. Document that process termination is not equivalent to power loss or physical media failure.
+## Boundaries not covered
+
+The hooks terminate a process; they do not inject short writes, disk-full errors during each write, read errors, `fsync`/directory-sync failures, rename permission failures, physical power loss, APFS journal recovery, controller cache loss, or failing media. Insufficient-space preflight and cancellation have separate tests, but these are not substitutes for OS-level error injection. The tests run on Darwin `x86_64` under `VirtualApple`, not on Intel hardware or Windows.
+
+The invariant established by current tests is limited to the enumerated points: after process termination the reopened container is either the prior confirmed state or a validated new state, with the password behavior asserted at rewrap boundaries. Do not extrapolate this evidence to power-loss durability or hardware failure.

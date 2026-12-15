@@ -1,47 +1,37 @@
-# Architecture audit — Phase 0
+# Architecture audit — Keeper storage hardening
 
-Status: **completed for the inspected paths; audit remains in progress for the full specification**.
+Status: **baseline audit completed; subsequent code-path changes and remaining evidence are summarized below**.
 
-## Scope and reproducibility
+## Baseline and scope
 
 - Repository: `Scrimaser2/Keeper` (`photovault` Go module).
-- Base: `origin/main`, commit `dead7ba7ae7dae31e628d83fe0dda418ec009425`.
+- Base: `origin/main`, `dead7ba7ae7dae31e628d83fe0dda418ec009425`.
 - Audit date: 2026-12-11.
-- Commands and exact evidence are recorded in `benchmark-baseline.md` and the test `TestPVLT0003DeleteRetainsPayloadUntilCompaction`.
-- Recent history inspected: PVLT0003 commit/key rotation hardening (`dead7ba`), deltas/checkpoints (`64b2db2`), wrapped DEK (`6903f13`), authenticated transaction payloads (`688ac55`), append-only storage (`37a4561`).
+- Worktree: `/Users/redcollar/.codex/worktrees/storage-hardening/Keeper`.
+- Branch: `codex/storage-hardening-automatic-compaction`.
+- Main checkout remained on `main`; no push, merge, CI, or cloud pipeline was created.
+- History inspected included append-only storage, PVLT0003 wrapping, authenticated commits, deltas/checkpoints, and DEK rotation.
 
-## Confirmed findings
+## Confirmed baseline findings
 
-1. **Deleting PVLT0003 data does not reclaim payload bytes.** `Service.Delete` routes through `rewriteStreamWithTags`; the PVLT0003 branch appends a transaction. The new delta contains a tombstone; it leaves the encrypted item record in place. The regression/audit test measured 1,704,461 bytes before delete, 1,704,761 after delete, and 338 after compaction for a deterministic 1,572,864-byte payload. This confirms logical deletion and physical reclamation are separate.
-2. **Replacement and successive imports append.** `Service.Create` opens lazy readers for new source files and calls `appendStreamV3Transaction`; existing payloads are referenced at their previous offsets. Replacing a path with changed bytes therefore makes the former block unreachable until compaction.
-3. **Deduplication does not create shared block references.** Import tracks SHA-256 values and skips a duplicate file before writing it. The current index has per-path entries and rejects overlapping active record ranges. A future accounting implementation must not infer shared blocks from equal hashes; the current writer avoids writing the duplicate and does not add a path reference to the same block.
-4. **Metadata and tags append index commits.** Tag and metadata operations ultimately call `rewriteStreamWithTags`, whose PVLT0003 path appends an index transaction without copying payloads. Index deltas are checkpointed as full snapshots every 32 commits (`streamV3CheckpointInterval`). Older commits remain in the file until compaction.
-5. **Explicit compaction already exists.** `Service.Compact` holds `lockCollection` and calls `compactStreamV3`. The compactor copies only current live entries, verifies each copied encrypted record by reading/decrypting it, writes a fresh checkpoint, syncs the output through the final commit seal, closes files, and renames the temporary file over the original. Existing sessions retain their opened file handle as a snapshot. There is no free-space preflight or explicit parent-directory sync in this path. These omissions are audit findings, not proof of data loss.
-6. **Cross-process write locking exists.** Unix uses `flock(LOCK_EX)` on a sibling `.lock` file; the Windows implementation has a separate platform lock path. Compaction holds the same lock for its whole operation, so the existing design is blocking rather than optimistic. The current tests include a two-process writer scenario.
-7. **Index replay allocates and serializes repeatedly.** `readStreamV3CommitAtDepth` recursively opens deltas, builds maps, sorts entries, marshals a snapshot, then parses it again; its recursion is bounded by the 32-commit checkpoint interval. This is directly confirmed in source. No replay benchmark existed in `make bench` at baseline.
-8. **Finding the latest commit can read the entire file.** `findLatestStreamV3Commit` scans backward in 64 KiB chunks until it finds a valid footer/seal. A normally completed sealed commit is at EOF, so a fixed-position probe could avoid that scan while retaining the current recovery scan as fallback. This is a confirmed inefficiency; a format change is not required for this optimization.
-9. **Security-tab operations can overlap.** `newSecurityForm` starts a new goroutine on every click, with no shared operation state, cancellation, progress, or stale-container guard. It reports only a final string. The form does not show storage statistics or auto-compaction settings.
-10. **Temporary viewer plaintext has partial lifecycle handling.** `internal/media/viewer.go` creates private temporary directories and files and removes them after helper completion. Startup recovery, ownership tracking across instances, and an explicit active-session registry are absent in the inspected code. Do not claim physical erasure on APFS/SSD.
+1. **Delete did not physically shrink PVLT0003.** `Service.Delete` appended a tombstone/index transaction. `TestPVLT0003DeleteRetainsPayloadUntilCompaction` reproduced 1,704,461 bytes before delete, 1,704,761 after, and 338 bytes after empty compaction for a deterministic 1,572,864-byte payload.
+2. **Replacement and metadata edits append.** A replacement makes its former record unreachable until compaction; metadata/tag edits append index history without copying payloads.
+3. **Content deduplication skips duplicate imports; it does not add a second path reference to a shared physical record.** Accounting still uses unique physical ranges and fails closed on overlap/unknown regions.
+4. **Existing checkpoints are full snapshots every 32 commits.** Prior to this work, replay rebuilt/sorted intermediate entry lists and performed unnecessary JSON marshal/unmarshal work. The replay now applies the authenticated chain to a single working map and sorts only the final result; full range validation still runs per commit. The interval remains fixed and no tail locator was added.
+5. **Explicit compaction already existed but lacked exact accounting preflight, cancellation/progress, source-generation validation, parent-directory sync, and robust abandoned-temp cleanup.** These have been added. The full-duration exclusive lock remains by design; production-sized lock time is unmeasured.
+6. **Cross-process writer locking existed.** Automatic compaction now uses a nonblocking lock attempt; deterministic tests verify deferral while the lock is held. A separate two-process compaction stress test remains NOT RUN.
+7. **Automatic policy/scheduling was absent.** A bounded per-session worker, configurable policy, debounce/cooldown, critical-operation blockers, bounded retries, I/O limiting, and per-container UI preferences have been added.
+8. **Security-tab operations previously allowed repeated untracked starts.** The current security form guards concurrent starts, tracks an operation ID and selected path, runs work off the UI thread, and ignores stale completions. Restore and create run asynchronously. Operation compatibility is still primarily enforced by per-container locks and compaction blockers, not a fully centralized operation registry.
+9. **Viewer plaintext lacked startup cleanup and active-instance lease coordination.** Preview files now use private, unique directories, exclusive file creation, owner/age/prefix/symlink checks, startup cleanup, and a lease inherited by the native viewer where supported. Full physical erasure is not claimed.
+10. **PVLT0003 key-slot generation is outside the current slot AAD.** The generation can affect slot selection and permit denial of service; it cannot forge a slot. In-place remediation would break compatibility, so the limitation is documented. Password-change generation overflow now fails closed.
 
-## Confirmed versus unconfirmed assumptions
+## Initial measurements and baseline verification
 
-- **Confirmed:** a logical delete does not reduce the PVLT0003 file; explicit compaction reclaims dead payload bytes.
-- **Not present as a current mechanism:** mass-delete API/batching; policy scheduler; storage-space accounting; cancellation/progress model for compaction; crash fault-injection harness; tail locator.
-- **Deduplication assumption corrected:** duplicate inputs are skipped by content hash; there are no shared active block references in the current writer.
-- **Not yet established:** precise behavior of every migration and key-slot crash boundary; APFS allocated-byte accuracy; 10/100 GiB production-shaped workloads; sustained memory under concurrent viewing and compaction.
+Baseline `go test ./...`, `go test -race ./...`, and `go vet ./...` passed. The baseline 8 MiB stream read was 530,332,291 ns/op, 5,523,936 B sampled heap delta, 25,187,368 B/op, and 250,170 allocations/op on Darwin 25.3.0, Go 1.25.0, `darwin/amd64`, `VirtualApple @ 2.50GHz`. This is not Intel Mac evidence. See `benchmark-baseline.md` for methodology and limits.
 
-## Baseline verification
+## Resolved and open items
 
-- `go test ./...`: PASS.
-- `go test -race ./...`: PASS.
-- `go vet ./...`: PASS.
-- Existing `make bench`: PASS; one 8 MiB streaming-read microbenchmark. Full sample is in `benchmark-baseline.md`.
-- `make fuzz`, local app build, real-app UI inspection, fault injection, and requested large-load matrix: NOT RUN at Phase 0.
+- Resolved: unique-range byte accounting; exact logical/estimated candidate stats; disk preflight; verified bounded atomic compaction; automatic scheduling; selected process-exit fault matrix; map-based delta replay; plaintext temp cleanup and leases; UI controls and local validation targets.
+- Open: adaptive checkpoints and tail locator; 100,000-entry index-replay measurements (the separate 100,000-file storage-accounting workload passed); 100 GiB compaction, peak RSS, device-level I/O/write amplification, and lock-duration metrics; full competing-compaction stress; injected short-write/fsync/rename failures; Windows runtime/allocated-byte testing; Intel Mac runtime; independent crypto audit; and functional real-app scenarios. Repeated 1/10 GiB compaction and 10,000/100,000-file storage-accounting measurements passed; see `benchmark-results.md`.
 
-## Risks to resolve before broad claims
-
-- Compaction has no disk-space preflight and no parent-directory sync after rename.
-- A crash/failure injected at the rename or directory-sync boundary is not covered by existing tests.
-- Auto-compaction must not keep an open password string solely for background work; it should use the already-open session's cryptographic context or require a foreground action.
-- Full historical accounting must be metadata-only and explicitly classify malformed/uncommitted ranges as unknown; it must not claim exactness after a broken history chain.
-- The benchmark environment reports `GOARCH=amd64` under a Darwin arm64 kernel. It is not evidence of testing on an Intel Mac.
+The audit does not claim production readiness. Detailed results and reproduction commands are in the phase reports and acceptance matrix.

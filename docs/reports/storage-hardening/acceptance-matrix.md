@@ -1,23 +1,29 @@
 # Acceptance matrix
 
-Status: **active; critical requirements remain open**.
+Status: **implementation is in place; local verification is mostly complete. UI functional verification and platform/scale evidence remain open, so this is not a production-ready claim.** Updated 2026-12-15.
 
-| Requirement | Phase 0 status | Evidence / next gate |
+| Requirement | Status | Evidence / remaining gate |
 |---|---|---|
-| Separate branch/worktree from latest main | PASS | Branch `codex/storage-hardening-automatic-compaction`, base `dead7ba`, attached worktree. |
-| Confirm physical-space issue | PASS | `TestPVLT0003DeleteRetainsPayloadUntilCompaction`; byte sizes in baseline report. |
-| Exact storage accounting and unknown ranges | PASS (focused fixtures) | `Service.StorageUsage`; V2/V3 byte partition; delete/replacement/dedup/metadata/checkpoint/tail/corrupt-history tests. Large-scale/common-range fixtures remain NOT RUN. |
-| Manual compaction safely reclaims dead blocks | PASS (focused local tests; platform limits) | `CompactWithOptions` preflight, 1 MiB reserve, bounded copy, cancellation, candidate payload verification, generation check, atomic rename, Unix directory sync; session/corrupt-payload tests pass. Crash injection and production-sized lock duration remain NOT RUN. |
-| Automatic policy/scheduler/settings/retries | NOT RUN | Phase 3 implementation/tests. |
-| Concurrent access and no stale publication | PARTIAL | Existing lock/process/session tests and compaction snapshot test pass; systematic two-process compaction, stale-generation fault injection, and write-wait duration remain NOT RUN. |
-| Crash/fault injection guarantees | NOT RUN | Phase 4 harness and matrix. |
-| Index/replay performance improvement | NOT RUN | Baseline benchmark inadequate; Phase 5 measurements required. |
-| Crypto, key-slot, plaintext-temp audit | PARTIAL | Initial threat model only; Phase 6 focused audit/tests required. |
-| GUI operation state and storage controls | NOT RUN | Phase 7 plus real app inspection. |
-| Backward compatibility | PARTIAL | Existing suite passes; full version/operation compatibility matrix missing. |
-| Baseline `go test ./...`, `go test -race ./...`, `go vet ./...` | PASS | `benchmark-baseline.md`. |
-| Changed `go test ./...` | PASS (before final reserve/bounds guard) | Full suite passed after accounting and compaction implementation; latest 1 MiB reserve/overflow guard has focused tests PASS, and final full suite remains a Phase 8 gate. |
-| Changed `go vet ./...` | PASS | Run after the final reserve and PVLT0002 bounds changes. |
-| `make fuzz`, `make security`, `make crash-test`, `make load-test` | NOT RUN | Commands do not all exist yet. |
-| Local app build and browser/app verification | NOT RUN | Phase 8. |
-| Production-ready claim | NOT CLAIMED | Critical checks remain incomplete. |
+| Separate branch/worktree from latest main; main checkout untouched | PASS | `codex/storage-hardening-automatic-compaction`, base `dead7ba7ae7dae31e628d83fe0dda418ec009425`, worktree under `.codex/worktrees`. |
+| Confirm physical-space behavior | PASS | `TestPVLT0003DeleteRetainsPayloadUntilCompaction`; 1,704,461 → 1,704,761 bytes on delete → 338 bytes after empty compaction. |
+| Exact storage accounting and byte partition | PASS for local fixtures, including 100,000 files | `Service.StorageUsage`; V2/V3, replacement, dedup, metadata, checkpoint, tail, corruption, and post-compaction tests. `BenchmarkStorageUsageFiles` completed at 100,000 files under `GOMEMLIMIT=500MiB`; corrupt-large-history workload remains NOT RUN. |
+| Safe manual compaction | PASS in local tests | Preflight/reserve, bounded copy, cancellation boundary, candidate payload verification, source generation check, atomic rename, Unix directory sync, open-reader snapshot tests. Windows durability, production lock duration, and real UI execution remain NOT RUN. |
+| Automatic policy, debounce, cooldown, resource blockers, bounded retry, preferences | PASS in local tests | `compaction_scheduler_test.go`; defaults match specification. Threshold quality is PROVISIONAL because representative throughput benchmarks are incomplete. |
+| Concurrency and no stale publication | PARTIAL | Cross-process writer test from existing suite; automatic compaction defers on held lock; source generation checked under lock. Two-process compaction stress, write wait time, and all operation combinations remain NOT RUN. |
+| Crash/fault injection | PASS for selected process-exit matrix | Append, rewrap slots, compact, rotation, migrations, crash reopen/recovery, and temp cleanup. Short-write/disk-full/fsync/rename error injection, two-process compaction, power-loss, and hardware failure are NOT RUN. |
+| Cross-process compaction lock exclusion | PASS (targeted test and race test) | `TestCompactionLockIsExclusiveAcrossProcesses` proves a second process returns `ErrCollectionBusy` while another holds the collection lock, then compaction and `Verify` succeed after release. Full competing compaction stress remains NOT RUN. |
+| PVLT0003 replay optimization | PARTIAL | Authenticated deltas update one map and sort once. Fixed checkpoint interval remains; adaptive checkpoints/tail locator and 100,000-entry index-replay measurements are NOT RUN. The separate 100,000-file storage-accounting workload passed. Paired replay benchmark is suggestive only because there was one baseline sample. |
+| Crypto and plaintext-temp hardening | PARTIAL | Generation overflow fails closed. Temp-dir permissions/lease/cleanup/symlink/active-session tests pass. No independent audit, rollback defense, Argon2id migration, or guaranteed secure erase. |
+| Storage GUI controls and long-operation handling | IMPLEMENTED; VISUAL SMOKE PASS; FUNCTIONAL UI NOT RUN | Real accounting, automatic toggle/settings, manual compaction, progress, cancel, current result/status. Actual app launched and the panel rendered; keyboard navigation reached `/private`, then the native chooser timed out enumerating `/private/tmp`. No test container was loaded. See `ui-verification.md`. |
+| Backward compatibility | PARTIAL | Existing suite plus PVLT0002 and direct-key PVLT0003 migration fixtures pass. A complete legacy format/operation/platform matrix remains NOT RUN. |
+| Changed `go test ./...` | PASS | Final `make check` passed after the benchmark harness and cross-process lock test were added; vault package took 214.305 s. |
+| Changed `go test -race -timeout=30m ./...` | PASS | Full suite completed with `GOCACHE=/private/tmp/keeper-gocache`; vault package took 582.980 s. The subsequently added cross-process compaction test also passed a targeted `go test -race` run (14.235 s). |
+| `make lint` / `go vet ./...` | PASS | Formatting check and vet completed. |
+| `make security` | PASS (local-only scan) | `go mod verify` and checked-in secret-pattern scan passed. Online vulnerability database scan NOT RUN. |
+| `make check` | PASS | Final lint, security scan, test-space preflight, and complete non-race test suite passed; vault tests took 214.305 s. |
+| `make fuzz`, `make bench`, `make crash-test`, `make load-test` | PASS (bounded local settings) | Four default fuzz targets (30 s each), microbenchmarks (1 iteration × 3, 1,000 files), crash matrix, and load runs at 1,000 / 10,000 / 100,000 files; 10k/100k runs used `GOMEMLIMIT=500MiB`. Full outputs summarized in `benchmark-results.md` and `crash-consistency.md`. |
+| Local macOS Universal build | PASS | `make build`; `arm64` + `x86_64`, ad-hoc signature, strict codesign verification. VirtualApple `amd64` host is not Intel Mac evidence. |
+| 1/10/100 GiB compaction/RSS/write-amplification matrix | 1 GiB and 10 GiB PASS (3 repetitions); 100 GiB NOT RUN | The repeated 1/10 GiB runs report compaction throughput, logical/allocated reclamation, output-file ratio, and sampled Go heap; one additional 10 GiB run passed under `GOMEMLIMIT=500MiB`. The 100 GiB case requires about 300 GiB plus headroom; 46–47 GiB was free, so it was skipped. RSS and device-level I/O remain NOT RUN. |
+| Windows runtime/durability and Intel Mac verification | NOT RUN | `GOOS=windows GOARCH=amd64 go build ./internal/vault ./internal/media` passed. A whole-app cross-build is blocked by Fyne's `go-gl/gl` build constraints in this environment. No Windows runtime or Intel Mac is available; cross-compilation is not runtime evidence. |
+| No CI/CD, cloud pipeline, push, merge, or release | PASS | No such files/actions were created and no remote mutation was performed. |
+| Production-ready claim | NOT CLAIMED | UI functional checks, scale, Windows/Intel runtime, independent review, and some failure modes remain incomplete. |
