@@ -67,14 +67,14 @@
     "native_ui_functional_storage_and_compaction": "NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
     "windows_runtime": "NOT_RUN",
     "intel_mac_runtime": "NOT_RUN",
-    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_PREFLIGHT_BLOCKED_300_25_GIB_NEEDED_16_5_GIB_FREE",
+    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_PREFLIGHT_BLOCKED_300_25_GIB_NEEDED_16_5_GIB_FREE_NO_MORE_SIZE_TESTS_PER_USER",
     "independent_cryptographic_audit": "NOT_RUN"
   },
   "known_gates": [
     "Native UI functional scenarios require a responsive UI automation surface; macOS is unlocked but the Library app remains running and CUA still times out binding its window.",
     "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
     "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
-    "100 GiB preflight required 314,834,944 KiB and found 17,298,384 KiB free on 2026-12-15; it exited before the benchmark. The post-cleanup df reported 16 GiB free.",
+    "100 GiB preflight required 314,834,944 KiB and found 17,298,384 KiB free on 2026-12-15; it exited before the benchmark. The post-cleanup df reported 16 GiB free. The user instructed no further container-size tests.",
     "The race suite passed locally. Physical disk-full behavior, power-loss, storage hardware failure, and independent cryptographic review remain outside this run."
   ],
   "remote_actions": "none: no CI/CD, push, merge, or release"
