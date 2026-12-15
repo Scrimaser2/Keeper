@@ -37,7 +37,8 @@ The requested implementation is available on the isolated worktree branch `codex
 
 - `06d0d71` — storage engine, scheduler, crash recovery, security, and benchmark harness.
 - `4926574` — storage UI, asynchronous operation guards, and removal of the fake operations panel.
-- `92a939a6fa02a22b2f2df4c43c79444cc06a1e46` — local validation workflows; this is the implementation head SHA before this report-only commit.
+- `92a939a` — local validation workflows.
+- `cce79e6752ba0c2147c6c89431ca622618f54cd3` — refreshed and verified Universal app bundle; implementation head SHA before this report-only commit.
 
 No remote operation was performed.
 

@@ -6,11 +6,12 @@
   "base_ref": "origin/main",
   "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
   "branch": "codex/storage-hardening-automatic-compaction",
-  "implementation_head_sha": "92a939a6fa02a22b2f2df4c43c79444cc06a1e46",
+  "implementation_head_sha": "cce79e6752ba0c2147c6c89431ca622618f54cd3",
   "implementation_commits": [
     "06d0d71 feat(vault): harden compaction and recovery",
     "4926574 feat(ui): add storage and compaction controls",
-    "92a939a chore: add local storage verification workflows"
+    "92a939a chore: add local storage verification workflows",
+    "cce79e6 build: update Universal app bundle"
   ],
   "reports": [
     "architecture-audit.md",
