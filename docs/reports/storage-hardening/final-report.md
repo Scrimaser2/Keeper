@@ -18,9 +18,10 @@ PVLT0003 deletion appends a tombstone/index transaction but leaves deleted ciphe
 
 ## Local verification completed
 
-- `go test ./...` passed after the final UI changes. `make check` passed, including lint, local security scan, test-space preflight, and a complete non-race test run.
+- `make check` passed with the follow-up publication/write-order concurrency test included: lint, local security scan, test-space preflight, and the complete non-race suite all passed; `internal/vault` took 165.471 s.
 - `go test -race -timeout=30m ./...` passed all packages (vault 582.980 s). `make fuzz`, `make bench`, `make crash-test`, and `make load-test` also passed with bounded local settings.
 - After adding the cross-process compaction lock test, it passed both a focused ordinary run and a focused race run. Final `make check` also passed with the new test and benchmark harness (vault 214.305 s).
+- A follow-up concurrency test holds compaction at the atomic publication boundary, confirms a second compaction is rejected, and confirms a concurrent deletion commits afterward without losing the surviving payload. Its focused ordinary run passed in 8.438 s and focused race run passed in 33.500 s; the subsequent complete `make check` also passed with this test included.
 - `make build` produced a universal `arm64` + `x86_64` macOS app and passed strict ad-hoc code-signature verification.
 - Windows cross-compilation of the storage and media packages passed. The full Fyne application did not cross-compile in this environment because `go-gl/gl` excludes all files for the Windows target; no Windows runtime behavior was tested.
 - Reproducible compaction benchmarks passed at 1 GiB and 10 GiB with three samples each. Median throughput was 57.88 MiB/s and 76.49 MiB/s respectively; all six runs passed post-compaction `Verify`. An additional 10 GiB run passed with `GOMEMLIMIT=500MiB`. Constrained `StorageUsage` workloads passed at 10,000 and 100,000 files under the 500 MiB Go memory limit.
@@ -29,7 +30,7 @@ PVLT0003 deletion appends a tombstone/index transaction but leaves deleted ciphe
 
 ## Remaining verification and limitations
 
-Functional UI scenarios, 100 GiB compaction, process RSS/device I/O and long-lock measurements, full competing-compaction stress, short-write/fsync/rename/disk-full injection, Windows runtime, Intel Mac runtime, power-loss behavior, and independent cryptographic review remain open. The 100 GiB case would require about 300 GiB plus headroom; only 46–47 GiB was free, so it was skipped. Windows durability was not tested. No adaptive checkpoints, tail locator, Argon2id migration, rollback protection, secure erase guarantee, or per-object key erasure were added. Compaction reclaims current-file space but cannot erase old copies in backups, APFS snapshots, copy-on-write blocks, or SSD wear-leveling areas.
+Functional UI scenarios, 100 GiB compaction, process RSS/device I/O and long-lock measurements, repeated competing-compaction stress, short-write/fsync/rename/disk-full injection, Windows runtime, Intel Mac runtime, power-loss behavior, and independent cryptographic review remain open. The 100 GiB case would require about 300 GiB plus headroom; only 46–47 GiB was free, so it was skipped. Windows durability was not tested. No adaptive checkpoints, tail locator, Argon2id migration, rollback protection, secure erase guarantee, or per-object key erasure were added. Compaction reclaims current-file space but cannot erase old copies in backups, APFS snapshots, copy-on-write blocks, or SSD wear-leveling areas.
 
 The requested implementation is available on the isolated worktree branch `codex/storage-hardening-automatic-compaction`; the primary checkout remains untouched. No CI/CD, push, merge, or release was performed. Keep the goal open until the native UI functional gate and any required platform/scale acceptance are satisfied.
 
@@ -39,6 +40,10 @@ The requested implementation is available on the isolated worktree branch `codex
 - `4926574` — storage UI, asynchronous operation guards, and removal of the fake operations panel.
 - `92a939a` — local validation workflows.
 - `cce79e6752ba0c2147c6c89431ca622618f54cd3` — refreshed and verified Universal app bundle; implementation head SHA before this report-only commit.
+
+## Follow-up verification commit
+
+- `e8f2d6e507e932e086d845786674b0b54097ef4b` — publication/write-order concurrency test. Focused ordinary run, focused race run, and the complete `make check` passed with it included.
 
 No remote operation was performed.
 
