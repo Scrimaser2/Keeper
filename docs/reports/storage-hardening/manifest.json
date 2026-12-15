@@ -56,7 +56,7 @@
     "macos_universal_build": "PASS_ADHOC_SIGNED_AFTER_IO_HARDENING",
     "windows_vault_media_cross_compile": "PASS",
     "windows_full_application_cross_compile": "BLOCKED_GO_GL_BUILD_CONSTRAINTS",
-    "compaction_1gib": "PASS_3_SAMPLES",
+    "compaction_1gib": "PASS_3_SAMPLES_PLUS_3_WITH_500MIB_GOMEMLIMIT",
     "compaction_10gib": "PASS_3_SAMPLES_PLUS_500MIB_GOMEMLIMIT_RUN",
     "storage_usage_100k_files": "PASS_GOMEMLIMIT_500MIB",
     "cross_process_compaction_lock_test": "PASS_NORMAL_AND_TARGETED_RACE",

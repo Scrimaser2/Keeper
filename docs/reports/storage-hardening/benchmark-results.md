@@ -41,6 +41,8 @@ Every run reported a `file-write-amp` of 1.000031, meaning the compacted contain
 
 An additional 10 GiB run under `GOMEMLIMIT=500MiB` passed setup, compaction, and verification: 126.457 s, 40.49 MiB/s, 5,368,873,424 compacted-file bytes, and 6,458,280 B sampled peak Go heap. It is a single constrained sample; the three-run table above remains the comparable timing set.
 
+A follow-up 1 GiB run on 2026-12-15 completed three samples with `GOMEMLIMIT=500MiB`; each run passed post-compaction `Service.Verify`. Compaction durations were 7.191, 7.686, and 8.251 s (median 7.686 s); throughput was 71.20, 66.62, and 62.05 MiB/s (median 66.62 MiB/s). Allocated bytes reclaimed were 545,243,136; 542,097,408; and 553,631,744, with sampled peak Go heap from 5,402,936 to 8,552,360 B. These are separate constrained samples, not replacements for the original table. The test-space preflight reported 17,982,568 KiB free; the task-specific Go cache and fixture directory were removed after the run.
+
 Separate constrained load runs exercised 10,000 and 100,000 small files with `GOMAXPROCS=2`, `GOMEMLIMIT=500MiB`, and `-benchtime=1x`. `BenchmarkStorageUsageFiles` measured 414.5 ms / 42,321,472 B/op / 290,515 allocs at 10,000 files, and 1,216.0 ms / 335,866,848 B/op / 652,786 allocs at 100,000 files. Allocation bytes are cumulative per operation, not peak memory; the 100,000-file case passed under the configured Go memory limit.
 
 Reproduce the compaction matrix with:
