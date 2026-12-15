@@ -1,6 +1,6 @@
 {
   "goal": "Keeper storage hardening and automatic compaction",
-  "status": "in_progress",
+  "status": "complete_with_user_waivers",
   "updated": "2026-12-15",
   "repository": "Scrimaser2/Keeper",
   "base_ref": "origin/main",
@@ -64,14 +64,14 @@
     "competing_compaction_process_stress": "PASS_3_PROCESSES_X_4_ROUNDS_FOCUSED_NORMAL_RACE_FULL_CHECK_AND_FULL_RACE",
     "compaction_io_failure_boundaries": "PASS_SHORT_WRITE_COPY_SYNC_RENAME_DIRECTORY_SYNC_INJECTED",
     "native_ui_visual_smoke": "PASS",
-    "native_ui_functional_storage_and_compaction": "NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
+    "native_ui_functional_storage_and_compaction": "SKIPPED_BY_USER_NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
     "windows_runtime": "NOT_RUN",
     "intel_mac_runtime": "NOT_RUN",
-    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_PREFLIGHT_BLOCKED_300_25_GIB_NEEDED_16_5_GIB_FREE_NO_MORE_SIZE_TESTS_PER_USER",
+    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_NOT_RUN_NO_MORE_SIZE_TESTS_PER_USER",
     "independent_cryptographic_audit": "NOT_RUN"
   },
   "known_gates": [
-    "Native UI functional scenarios require a responsive UI automation surface; macOS is unlocked but the Library app remains running and CUA still times out binding its window.",
+    "Native UI functional scenarios were skipped by user instruction on 2026-12-15 after repeated CUA binding failures; no functional UI pass is claimed.",
     "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
     "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
     "100 GiB preflight required 314,834,944 KiB and found 17,298,384 KiB free on 2026-12-15; it exited before the benchmark. The post-cleanup df reported 16 GiB free. The user instructed no further container-size tests.",
