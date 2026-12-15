@@ -6,18 +6,22 @@
   "base_ref": "origin/main",
   "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
   "branch": "codex/storage-hardening-automatic-compaction",
-  "implementation_head_sha": "cce79e6752ba0c2147c6c89431ca622618f54cd3",
-  "verification_commit_sha": "c9f3647c8884573abf7587586c93b20d174da160",
+  "implementation_head_sha": "fb4c0fca0a48a2afdb884264abb623123eb3b686",
+  "verification_commit_sha": "f4ccd08f74f4cf8ff82f771dd38138bc67e0eccf",
   "verification_commits": [
     "e8f2d6e507e932e086d845786674b0b54097ef4b",
     "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0",
-    "c9f3647c8884573abf7587586c93b20d174da160"
+    "c9f3647c8884573abf7587586c93b20d174da160",
+    "f4ccd08f74f4cf8ff82f771dd38138bc67e0eccf",
+    "fb4c0fca0a48a2afdb884264abb623123eb3b686"
   ],
   "implementation_commits": [
     "06d0d71 feat(vault): harden compaction and recovery",
     "4926574 feat(ui): add storage and compaction controls",
     "92a939a chore: add local storage verification workflows",
-    "cce79e6 build: update Universal app bundle"
+    "cce79e6 build: update Universal app bundle",
+    "f4ccd08 test: cover compaction I/O failure boundaries",
+    "fb4c0fc build: refresh Universal app after I/O hardening"
   ],
   "reports": [
     "architecture-audit.md",
@@ -40,16 +44,16 @@
     "delete_compaction_reproduction": "PASS",
     "storage_accounting_and_manual_compaction": "PASS_LOCAL_TESTS",
     "go_test_all": "PASS",
-    "go_test_race_all_timeout_30m": "PASS_FULL_MAKE_RACE_VAULT_683_341S",
-    "make_check": "PASS_WITH_PUBLICATION_WRITER_ORDER_AND_MULTI_PROCESS_STRESS",
+    "go_test_race_all_timeout_30m": "PASS_FULL_MAKE_RACE_VAULT_1201_604S",
+    "make_check": "PASS_WITH_CONCURRENCY_AND_IO_FAILURE_TESTS_VAULT_145_558S",
     "make_race": "PASS_WITH_TEST_TIMEOUT_30M",
     "test_timeout_default": "30M",
     "make_fuzz": "PASS_BOUNDED_30S_PER_TARGET",
     "make_bench": "PASS_LIMITED_MICROBENCHMARK",
     "make_crash_test": "PASS_SELECTED_PROCESS_EXIT_MATRIX",
-    "make_load_test": "PASS_1000_FILES_CONSTRAINED",
+    "make_load_test": "PASS_1000_10000_100000_FILES_CONSTRAINED",
     "make_security": "PASS_LOCAL_ONLY_VULNERABILITY_DATABASE_NOT_RUN",
-    "macos_universal_build": "PASS_ADHOC_SIGNED",
+    "macos_universal_build": "PASS_ADHOC_SIGNED_AFTER_IO_HARDENING",
     "windows_vault_media_cross_compile": "PASS",
     "windows_full_application_cross_compile": "BLOCKED_GO_GL_BUILD_CONSTRAINTS",
     "compaction_1gib": "PASS_3_SAMPLES",
@@ -58,6 +62,7 @@
     "cross_process_compaction_lock_test": "PASS_NORMAL_AND_TARGETED_RACE",
     "compaction_publication_writer_order_test": "PASS_NORMAL_TARGETED_RACE_AND_MAKE_CHECK",
     "competing_compaction_process_stress": "PASS_3_PROCESSES_X_4_ROUNDS_FOCUSED_NORMAL_RACE_FULL_CHECK_AND_FULL_RACE",
+    "compaction_io_failure_boundaries": "PASS_SHORT_WRITE_COPY_SYNC_RENAME_DIRECTORY_SYNC_INJECTED",
     "native_ui_visual_smoke": "PASS",
     "native_ui_functional_storage_and_compaction": "NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
     "windows_runtime": "NOT_RUN",
@@ -70,7 +75,7 @@
     "Windows and Intel Mac runtime durability have not been tested; Fyne app cross-compilation is blocked by go-gl constraints in this environment.",
     "100 GiB compaction, peak RSS, device-level write amplification, and lock duration remain unmeasured.",
     "100 GiB compaction was skipped because it needs about 300 GiB plus headroom; 46–47 GiB was free.",
-    "The race suite passed locally, but power-loss, storage hardware failure, and independent cryptographic review remain outside this run."
+    "The race suite passed locally. Physical disk-full behavior, power-loss, storage hardware failure, and independent cryptographic review remain outside this run."
   ],
   "remote_actions": "none: no CI/CD, push, merge, or release"
 }
