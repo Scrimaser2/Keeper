@@ -3,6 +3,7 @@
 GO ?= go
 GOFMT ?= gofmt
 FUZZTIME ?= 30s
+TEST_TIMEOUT ?= 30m
 BENCHCOUNT ?= 3
 BENCHTIME ?= 1x
 TEST_DATA_DIR ?= $(shell if [ -n "$$TMPDIR" ]; then printf '%s/keeper-tests' "$$TMPDIR"; else printf '%s' '/tmp/keeper-tests'; fi)
@@ -31,10 +32,10 @@ test-space:
 	sh scripts/check-test-space.sh "$(TEST_DATA_DIR)" "$(TEST_MAX_BYTES)"
 
 test: test-space
-	TMPDIR="$(TEST_DATA_DIR)" GOMAXPROCS="$(LOAD_CPU_LIMIT)" KEEPER_TEST_MAX_BYTES="$(TEST_MAX_BYTES)" $(GO) test -p "$(GO_PACKAGE_PARALLEL)" -parallel "$(GO_TEST_PARALLEL)" ./...
+	TMPDIR="$(TEST_DATA_DIR)" GOMAXPROCS="$(LOAD_CPU_LIMIT)" KEEPER_TEST_MAX_BYTES="$(TEST_MAX_BYTES)" $(GO) test -timeout="$(TEST_TIMEOUT)" -p "$(GO_PACKAGE_PARALLEL)" -parallel "$(GO_TEST_PARALLEL)" ./...
 
 race: test-space
-	TMPDIR="$(TEST_DATA_DIR)" GOMAXPROCS="$(LOAD_CPU_LIMIT)" KEEPER_TEST_MAX_BYTES="$(TEST_MAX_BYTES)" $(GO) test -race -p "$(GO_PACKAGE_PARALLEL)" -parallel "$(GO_TEST_PARALLEL)" ./...
+	TMPDIR="$(TEST_DATA_DIR)" GOMAXPROCS="$(LOAD_CPU_LIMIT)" KEEPER_TEST_MAX_BYTES="$(TEST_MAX_BYTES)" $(GO) test -race -timeout="$(TEST_TIMEOUT)" -p "$(GO_PACKAGE_PARALLEL)" -parallel "$(GO_TEST_PARALLEL)" ./...
 
 fuzz: test-space
 	TMPDIR="$(TEST_DATA_DIR)" GOMAXPROCS="$(LOAD_CPU_LIMIT)" $(GO) test ./internal/vault -run '^$$' -fuzz '^FuzzLegacyVaultDecoder$$' -fuzztime="$(FUZZTIME)"

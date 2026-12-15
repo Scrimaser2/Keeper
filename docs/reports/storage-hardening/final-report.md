@@ -18,9 +18,9 @@ PVLT0003 deletion appends a tombstone/index transaction but leaves deleted ciphe
 
 ## Local verification completed
 
-- `make check` passed with the follow-up publication/write-order concurrency test included: lint, local security scan, test-space preflight, and the complete non-race suite all passed; `internal/vault` took 165.471 s.
-- `go test -race -timeout=30m ./...` passed all packages (vault 582.980 s). `make fuzz`, `make bench`, `make crash-test`, and `make load-test` also passed with bounded local settings.
-- After adding the cross-process compaction lock test, it passed both a focused ordinary run and a focused race run. Final `make check` also passed with the new test and benchmark harness (vault 214.305 s).
+- After adding the three-process compaction stress test, `make check` passed again with the full non-race suite; `internal/vault` took 351.912 s. `make fuzz`, `make bench`, `make crash-test`, and `make load-test` also passed with bounded local settings.
+- The latest `make race` passed all packages with `TEST_TIMEOUT=30m`; `internal/vault` took 683.341 s. An earlier attempt hit Go's default 10-minute timeout during the existing PBKDF2-heavy `TestPVLT0003DefersItemCorruptionDetectionUntilRead`; the Makefile now configures a 30-minute default for test and race targets.
+- The cross-process lock-holder test passed focused ordinary and race runs, verifying that compaction defers while another process owns the collection lock.
 - A follow-up concurrency test holds compaction at the atomic publication boundary, confirms a second compaction is rejected, and confirms a concurrent deletion commits afterward without losing the surviving payload. Its focused ordinary run passed in 8.438 s and focused race run passed in 33.500 s; the subsequent complete `make check` also passed with this test included.
 - `make build` produced a universal `arm64` + `x86_64` macOS app and passed strict ad-hoc code-signature verification.
 - Windows cross-compilation of the storage and media packages passed. The full Fyne application did not cross-compile in this environment because `go-gl/gl` excludes all files for the Windows target; no Windows runtime behavior was tested.
@@ -30,7 +30,7 @@ PVLT0003 deletion appends a tombstone/index transaction but leaves deleted ciphe
 
 ## Remaining verification and limitations
 
-Functional UI scenarios, 100 GiB compaction, process RSS/device I/O and long-lock measurements, repeated competing-compaction stress, short-write/fsync/rename/disk-full injection, Windows runtime, Intel Mac runtime, power-loss behavior, and independent cryptographic review remain open. The 100 GiB case would require about 300 GiB plus headroom; only 46–47 GiB was free, so it was skipped. Windows durability was not tested. No adaptive checkpoints, tail locator, Argon2id migration, rollback protection, secure erase guarantee, or per-object key erasure were added. Compaction reclaims current-file space but cannot erase old copies in backups, APFS snapshots, copy-on-write blocks, or SSD wear-leveling areas.
+Functional UI scenarios, 100 GiB compaction, process RSS/device I/O and lock-wait distributions, larger compaction stress beyond the tested three-process/four-round scenario, short-write/fsync/rename/disk-full injection, Windows runtime, Intel Mac runtime, power-loss behavior, and independent cryptographic review remain open. The 100 GiB case would require about 300 GiB plus headroom; only 46–47 GiB was free, so it was skipped. Windows durability was not tested. No adaptive checkpoints, tail locator, Argon2id migration, rollback protection, secure erase guarantee, or per-object key erasure were added. Compaction reclaims current-file space but cannot erase old copies in backups, APFS snapshots, copy-on-write blocks, or SSD wear-leveling areas.
 
 The requested implementation is available on the isolated worktree branch `codex/storage-hardening-automatic-compaction`; the primary checkout remains untouched. No CI/CD, push, merge, or release was performed. Keep the goal open until the native UI functional gate and any required platform/scale acceptance are satisfied.
 
@@ -44,6 +44,11 @@ The requested implementation is available on the isolated worktree branch `codex
 ## Follow-up verification commit
 
 - `e8f2d6e507e932e086d845786674b0b54097ef4b` — publication/write-order concurrency test. Focused ordinary run, focused race run, and the complete `make check` passed with it included.
+- `23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0` — three processes × four compactions; focused ordinary run passed in 7.897 s and focused race run in 25.637 s, followed by passing full `make check` and `make race` runs.
+
+## Verification target fix
+
+- `TEST_TIMEOUT` is configurable and defaults to `30m` for `make test` and `make race`, so the full race suite does not rely on Go's shorter default. `make -n race` confirmed the target passes this timeout to `go test`.
 
 No remote operation was performed.
 

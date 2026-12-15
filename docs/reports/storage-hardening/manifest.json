@@ -7,7 +7,11 @@
   "base_sha": "dead7ba7ae7dae31e628d83fe0dda418ec009425",
   "branch": "codex/storage-hardening-automatic-compaction",
   "implementation_head_sha": "cce79e6752ba0c2147c6c89431ca622618f54cd3",
-  "verification_commit_sha": "e8f2d6e507e932e086d845786674b0b54097ef4b",
+  "verification_commit_sha": "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0",
+  "verification_commits": [
+    "e8f2d6e507e932e086d845786674b0b54097ef4b",
+    "23f2c61bd7e2afd1f25278ea02f7017bdc12b1d0"
+  ],
   "implementation_commits": [
     "06d0d71 feat(vault): harden compaction and recovery",
     "4926574 feat(ui): add storage and compaction controls",
@@ -35,8 +39,9 @@
     "delete_compaction_reproduction": "PASS",
     "storage_accounting_and_manual_compaction": "PASS_LOCAL_TESTS",
     "go_test_all": "PASS",
-    "go_test_race_all_timeout_30m": "PASS",
-    "make_check": "PASS_WITH_PUBLICATION_WRITER_ORDER_TEST",
+    "go_test_race_all_timeout_30m": "PASS_FULL_MAKE_RACE_VAULT_683_341S",
+    "make_check": "PASS_WITH_PUBLICATION_WRITER_ORDER_AND_MULTI_PROCESS_STRESS",
+    "make_race": "PASS_WITH_TEST_TIMEOUT_30M",
     "make_fuzz": "PASS_BOUNDED_30S_PER_TARGET",
     "make_bench": "PASS_LIMITED_MICROBENCHMARK",
     "make_crash_test": "PASS_SELECTED_PROCESS_EXIT_MATRIX",
@@ -50,11 +55,12 @@
     "storage_usage_100k_files": "PASS_GOMEMLIMIT_500MIB",
     "cross_process_compaction_lock_test": "PASS_NORMAL_AND_TARGETED_RACE",
     "compaction_publication_writer_order_test": "PASS_NORMAL_TARGETED_RACE_AND_MAKE_CHECK",
+    "competing_compaction_process_stress": "PASS_3_PROCESSES_X_4_ROUNDS_FOCUSED_NORMAL_RACE_FULL_CHECK_AND_FULL_RACE",
     "native_ui_visual_smoke": "PASS",
     "native_ui_functional_storage_and_compaction": "NOT_RUN_LIBRARY_WINDOW_INACCESSIBLE_TO_CUA",
     "windows_runtime": "NOT_RUN",
     "intel_mac_runtime": "NOT_RUN",
-    "large_scale_1_10_100_gib": "NOT_RUN",
+    "large_scale_1_10_100_gib": "PARTIAL_1_AND_10_GIB_PASS_100_GIB_NOT_RUN",
     "independent_cryptographic_audit": "NOT_RUN"
   },
   "known_gates": [

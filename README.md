@@ -41,6 +41,12 @@ photovault type=decrypt in="/path/to/vault-dir/photos.vault" out="/path/to/resto
 
 UI и CLI используют один сервис `vault`; представление не содержит кода формата или шифрования.
 
+## Локальные проверки
+
+Проверки выполняются локально. `make check` запускает форматирование, `go vet`, проверку зависимостей и секретов, контроль тестового диска и полный набор тестов. Для отдельных прогонов доступны `make test`, `make race`, `make fuzz`, `make bench`, `make crash-test`, `make load-test` и `make large-bench`.
+
+`TEST_TIMEOUT` по умолчанию равен `30m` и настраивает тайм-аут `make test` и `make race`. Объём и параллельность тестов можно ограничить через `TEST_MAX_BYTES`, `TEST_DATA_DIR`, `LOAD_CPU_LIMIT`, `GO_PACKAGE_PARALLEL` и `GO_TEST_PARALLEL`. Для fuzz- и benchmark-прогонов используйте `FUZZTIME`, `BENCHCOUNT` и `BENCHTIME`.
+
 ## Версия приложения
 
 Единственный источник версии — корневой файл `VERSION` в формате `MAJOR.MINOR.PATCH`. Исправления повышают PATCH, обратно совместимые функции — MINOR, несовместимые изменения — MAJOR. `make build` записывает значение в метаданные `.app` и встраивает его в CLI; `photovault --version` выводит встроенную версию. При подготовке следующего релиза обновляйте `VERSION` вместе с изменениями.
