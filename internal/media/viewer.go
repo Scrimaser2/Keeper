@@ -21,13 +21,17 @@ func DecodeImage(name string, source io.Reader, maxPixels int64, maxDimension in
 	if err != nil {
 		return nil, err
 	}
-	directory, err := os.MkdirTemp("", "library-image-decode-")
+	directory, lease, cleanup, err := createPrivateTempDirectory("library-image-decode-")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(directory)
-	path := filepath.Join(directory, filepath.Base(name))
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	defer cleanup()
+	contentDirectory := filepath.Join(directory, "content")
+	if err := os.Mkdir(contentDirectory, 0700); err != nil {
+		return nil, err
+	}
+	path := filepath.Join(contentDirectory, filepath.Base(name))
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
@@ -40,6 +44,7 @@ func DecodeImage(name string, source io.Reader, maxPixels int64, maxDimension in
 		return nil, closeErr
 	}
 	command := exec.Command(helper, "thumbnail", path, directory, strconv.FormatInt(maxPixels, 10), strconv.Itoa(maxDimension))
+	inheritTempLease(command, lease)
 	output, err := command.Output()
 	if err != nil {
 		return nil, fmt.Errorf("macOS image decoder failed: %w", err)
@@ -57,34 +62,40 @@ func (Viewer) Open(kind, name string, data io.ReadCloser) error {
 	if err != nil {
 		return err
 	}
-	directory, err := os.MkdirTemp("", "library-preview-")
+	directory, lease, cleanup, err := createPrivateTempDirectory("library-preview-")
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(directory, filepath.Base(name))
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600)
+	contentDirectory := filepath.Join(directory, "content")
+	if err := os.Mkdir(contentDirectory, 0700); err != nil {
+		cleanup()
+		return err
+	}
+	path := filepath.Join(contentDirectory, filepath.Base(name))
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
-		_ = os.RemoveAll(directory)
+		cleanup()
 		return err
 	}
 	_, copyErr := io.Copy(file, data)
 	closeErr := file.Close()
 	if copyErr != nil {
-		_ = os.RemoveAll(directory)
+		cleanup()
 		return copyErr
 	}
 	if closeErr != nil {
-		_ = os.RemoveAll(directory)
+		cleanup()
 		return closeErr
 	}
 	command := exec.Command(helper, kind, path, directory)
+	inheritTempLease(command, lease)
 	if err := command.Start(); err != nil {
-		_ = os.RemoveAll(directory)
+		cleanup()
 		return err
 	}
 	go func() {
 		_ = command.Wait()
-		_ = os.RemoveAll(directory)
+		cleanup()
 	}()
 	return nil
 }

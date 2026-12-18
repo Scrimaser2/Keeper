@@ -1,6 +1,7 @@
 package vault
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/hex"
@@ -30,10 +31,44 @@ type CreateOptions struct {
 }
 
 type CreateResult struct {
+	CollectionPath     string
 	DuplicateFiles     int
 	SkippedSymlinks    int
 	SkippedHiddenFiles int
 	ClearedFiles       int
+}
+
+type CompactionOptions struct {
+	Context           context.Context
+	Progress          func(CompactionProgress)
+	TryLock           bool
+	MaxBytesPerSecond int64
+}
+
+type CompactionProgress struct {
+	Stage          string
+	ProcessedBytes int64
+	TotalBytes     int64
+	Cancellable    bool
+}
+
+const (
+	CompactionStagePreparing  = "preparing"
+	CompactionStageCopying    = "copying"
+	CompactionStageVerifying  = "verifying"
+	CompactionStagePublishing = "publishing"
+	CompactionStageCompleted  = "completed"
+)
+
+var ErrInsufficientSpace = errors.New("insufficient free disk space for compaction")
+var ErrCollectionBusy = errors.New("collection is busy with another operation")
+
+func CollectionFilePath(destination string) (string, error) {
+	output, err := filepath.Abs(destination)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(output, archiveName), nil
 }
 
 type RestoreOptions struct {
@@ -214,6 +249,7 @@ func (Service) Create(options CreateOptions) (CreateResult, error) {
 			_ = closer.Close()
 		}
 	}
+	result.CollectionPath = collectionPath
 	if options.ClearSource {
 		imported := make(map[string]string, len(sourcePaths))
 		for name, path := range sourcePaths {
@@ -362,50 +398,163 @@ func (Service) Delete(path, key, name string) error {
 	return rewriteStream(path, key, remaining)
 }
 
-// Compact rewrites a PVLT0003 collection with only live item records.
-func (Service) Compact(path, key string) error {
+// Compact rewrites a collection with only live item records.
+func (service Service) Compact(path, key string) error {
+	return service.CompactWithOptions(path, key, CompactionOptions{})
+}
+
+// CompactWithOptions supports cancellation and byte-based progress. Cancellation
+// is honored through candidate verification and stops being available when the
+// operation enters the atomic publication stage.
+func (Service) CompactWithOptions(path, key string, options CompactionOptions) error {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	unlock, err := lockCollection(path)
 	if err != nil {
 		return err
 	}
 	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := ensureStreamFormatLocked(path, key); err != nil {
 		return err
 	}
-	var magic [8]byte
-	file, err := os.Open(path)
+	usage, err := (Service{}).StorageUsage(path, key)
+	if err != nil {
+		return fmt.Errorf("cannot compact without complete storage accounting: %w", err)
+	}
+	if !usage.AccountingComplete {
+		return errors.New("cannot compact a container with unknown storage ranges")
+	}
+	available, availableKnown, err := availableDiskBytes(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("cannot check free disk space for compaction: %w", err)
+	}
+	if !availableKnown {
+		return errors.New("free disk space is unavailable; compaction was not started")
+	}
+	if err := requireFreeSpace(usage.RequiredFreeBytes, available); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return compactStreamV3WithOptions(path, key, usage.EstimatedCompactedBytes, options)
+}
+
+// CompactSessionWithOptions compacts the latest PVLT0002/PVLT0003 snapshot using an
+// already-open session's in-memory key context. It does not retain or request a
+// password for delayed background work. The current header and commit are
+// reread under the collection lock before copying, so a newer committed
+// generation is used and a rotated DEK is rejected.
+func (Service) CompactSessionWithOptions(session *Session, options CompactionOptions) error {
+	ctx := options.Context
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	path, sessionHeader, sessionAEAD, err := session.compactionKeySnapshot()
 	if err != nil {
 		return err
 	}
-	_, readErr := io.ReadFull(file, magic[:])
-	_ = file.Close()
-	if readErr != nil {
-		return readErr
-	}
-	if string(magic[:]) == streamMagic {
-		if err := upgradeStreamV2ToV3(path, key); err != nil {
-			return err
-		}
-	} else if string(magic[:]) != streamV3Magic {
-		return errors.New("compaction requires a PVLT0002 or PVLT0003 collection")
-	} else {
-		file, err := os.Open(path)
+	var unlock func()
+	if options.TryLock {
+		var acquired bool
+		unlock, acquired, err = tryLockCollection(path)
 		if err != nil {
 			return err
 		}
-		header := make([]byte, streamV3WrappedSize)
-		n, readErr := file.Read(header)
-		_ = file.Close()
-		if readErr != nil && readErr != io.EOF {
-			return readErr
+		if !acquired {
+			return ErrCollectionBusy
 		}
-		if !isWrappedStreamV3Header(header[:n]) {
-			if err := upgradeStreamV3ToWrapped(path, key); err != nil {
-				return err
-			}
+	} else {
+		unlock, err = lockCollection(path)
+		if err != nil {
+			return err
 		}
 	}
-	return compactStreamV3(path, key)
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	source, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	sourceInfo, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	var usage StorageUsage
+	usage.LogicalBytes = sourceInfo.Size()
+	usage.AllocatedBytes, usage.AllocatedBytesAvailable = allocatedFileBytes(sourceInfo)
+	var magic [8]byte
+	if _, err := source.ReadAt(magic[:], 0); err != nil {
+		return err
+	}
+	var outputHeader []byte
+	var aead cipher.AEAD
+	var entries []Entry
+	var tags []Tag
+	var estimatedSize int64
+	if string(magic[:]) == streamMagic {
+		header, currentEntries, currentTags, readErr := readStreamV2IndexWithSessionKey(source, sessionHeader, sessionAEAD)
+		if readErr != nil {
+			return readErr
+		}
+		outputHeader = append([]byte(nil), header...)
+		copy(outputHeader[:8], streamV3Magic)
+		aead, entries, tags = sessionAEAD, currentEntries, currentTags
+		usage, err = storageUsagePVLT0002(path, source, sourceInfo, usage, header, aead, entries, tags, streamHeaderSize)
+		estimatedSize = usage.EstimatedCompactedBytes
+	} else {
+		header, currentAEAD, currentEntries, currentTags, latest, readErr := readStreamV3IndexWithSessionKey(source, sessionHeader, sessionAEAD)
+		if readErr != nil {
+			return readErr
+		}
+		outputHeader, aead, entries, tags = header, currentAEAD, currentEntries, currentTags
+		usage, err = storageUsagePVLT0003(path, source, sourceInfo, usage, header, aead, entries, tags, latest, int64(len(header)))
+		estimatedSize = usage.EstimatedCompactedBytes
+	}
+	if err != nil {
+		return fmt.Errorf("cannot compact without complete storage accounting: %w", err)
+	}
+	if !usage.AccountingComplete {
+		return errors.New("cannot compact a container with unknown storage ranges")
+	}
+	available, availableKnown, err := availableDiskBytes(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("cannot check free disk space for compaction: %w", err)
+	}
+	if !availableKnown {
+		return errors.New("free disk space is unavailable; compaction was not started")
+	}
+	if err := requireFreeSpace(usage.RequiredFreeBytes, available); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return compactStreamV3Snapshot(path, source, sourceInfo, streamV3Magic, outputHeader, aead, entries, tags, estimatedSize, options, false, "")
+}
+
+func requireFreeSpace(required, available int64) error {
+	if required < 0 || available < 0 {
+		return errors.New("invalid free-space measurement")
+	}
+	if available < required {
+		return fmt.Errorf("%w: need %d bytes, have %d bytes", ErrInsufficientSpace, required, available)
+	}
+	return nil
 }
 
 // ChangePassword rewraps the collection DEK without rewriting item payloads.

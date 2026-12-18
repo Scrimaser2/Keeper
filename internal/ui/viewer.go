@@ -44,7 +44,7 @@ func showTextContent(parent fyne.Window, title, text string) {
 	dialogWindow.Show()
 }
 
-func showPhoto(parent fyne.Window, photos []libraryItem, current int, loadPhoto func(string) (image.Image, error), deleteItem func(string) error, onClosed func()) {
+func showPhoto(parent fyne.Window, photos []libraryItem, current int, loadPhoto func(string) (image.Image, error), deleteItem func(string, func(error)), onClosed func()) {
 	if len(photos) == 0 || current < 0 || current >= len(photos) {
 		return
 	}
@@ -76,17 +76,28 @@ func showPhoto(parent fyne.Window, photos []libraryItem, current int, loadPhoto 
 		}
 	})
 	close := widget.NewButton("Закрыть просмотр", viewer.Close)
-	remove := widget.NewButtonWithIcon("Удалить", theme.DeleteIcon(), func() {
+	var remove *widget.Button
+	remove = widget.NewButtonWithIcon("Удалить", theme.DeleteIcon(), func() {
+		if viewerClosed.Load() {
+			return
+		}
 		name := photos[current].name
 		dialog.ShowConfirm("Удалить элемент", "Безвозвратно удалить его из хранилища?", func(confirmed bool) {
 			if !confirmed {
 				return
 			}
-			if err := deleteItem(name); err != nil {
-				dialog.ShowError(err, viewer)
-				return
-			}
-			viewer.Close()
+			remove.Disable()
+			deleteItem(name, func(err error) {
+				if viewerClosed.Load() {
+					return
+				}
+				if err != nil {
+					dialog.ShowError(err, viewer)
+					remove.Enable()
+					return
+				}
+				viewer.Close()
+			})
 		}, viewer)
 	})
 	showCurrent = func() {

@@ -136,6 +136,8 @@ func (manager *tagManager) openEditor(existing *vault.Tag) {
 			dialog.ShowInformation("Метка", "Введите название метки.", manager.owner.window)
 			return
 		}
+		release := manager.owner.beginCriticalOperation()
+		defer release()
 		saved, err := manager.owner.storage.SaveTag(manager.owner.collection, manager.owner.keyValue, updated)
 		if err != nil {
 			dialog.ShowError(err, manager.owner.window)
@@ -158,7 +160,10 @@ func (manager *tagManager) delete(tag vault.Tag) {
 		if !ok {
 			return
 		}
-		if err := manager.owner.storage.DeleteTag(manager.owner.collection, manager.owner.keyValue, tag.ID); err != nil {
+		release := manager.owner.beginCriticalOperation()
+		defer release()
+		err := manager.owner.storage.DeleteTag(manager.owner.collection, manager.owner.keyValue, tag.ID)
+		if err != nil {
 			dialog.ShowError(err, manager.owner.window)
 			return
 		}
@@ -199,7 +204,10 @@ func (manager *tagManager) assignToItem(name string) {
 			return
 		}
 		tag := byName[selectTag.Selected]
-		if _, err := manager.owner.storage.AssignTag(manager.owner.collection, manager.owner.keyValue, tag.ID, []string{name}); err != nil {
+		release := manager.owner.beginCriticalOperation()
+		defer release()
+		_, err := manager.owner.storage.AssignTag(manager.owner.collection, manager.owner.keyValue, tag.ID, []string{name})
+		if err != nil {
 			dialog.ShowError(err, manager.owner.window)
 			return
 		}

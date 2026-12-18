@@ -67,7 +67,10 @@ func writeCollection(path string, files map[string][]byte, key string) error {
 	if err := temporary.Close(); err != nil {
 		return err
 	}
-	return os.Rename(temporaryPath, path)
+	if err := os.Rename(temporaryPath, path); err != nil {
+		return err
+	}
+	return syncDirectory(path)
 }
 
 func encode(files map[string][]byte, password string) ([]byte, error) {

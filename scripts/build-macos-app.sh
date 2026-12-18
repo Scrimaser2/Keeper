@@ -14,7 +14,7 @@ ICONSET="$TEMP_BUILD/AppIcon.iconset"
 trap 'rm -rf "$TEMP_BUILD"' EXIT HUP INT TERM
 
 mkdir -p "$DIST" "$ICONSET" "$APP/Contents/MacOS" "$APP/Contents/Helpers" "$APP/Contents/Resources"
-cp "$ROOT/internal/ui/operations.json" "$APP/Contents/Resources/operations.json"
+rm -f "$APP/Contents/Resources/operations.json"
 
 for SPEC in "icp4 16" "icp5 32" "icp6 64" "ic07 128" "ic08 256" "ic09 512" "ic10 1024"; do
 	set -- $SPEC

@@ -8,7 +8,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 )
 
-func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObject {
+func newSecurityForm(window fyne.Window, storage SecurityStorage, library *Library) fyne.CanvasObject {
 	collection := ""
 	pathLabel := widget.NewLabel("Не выбрано")
 	currentPassword := widget.NewPasswordEntry()
@@ -17,10 +17,34 @@ func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObj
 	newPassword.SetPlaceHolder("Новый ключ доступа")
 	confirmPassword := widget.NewPasswordEntry()
 	confirmPassword.SetPlaceHolder("Повторите новый ключ")
-	status := widget.NewLabel("Операции проверки и ротации могут занять время на больших хранилищах")
+	status := widget.NewLabel("")
 	status.Wrapping = fyne.TextWrapWord
+	var busy bool
+	var operationID uint64
+	operationButtons := make([]*widget.Button, 0, 4)
+	passwordFields := []*widget.Entry{currentPassword, newPassword, confirmPassword}
+	setBusy := func(value bool) {
+		busy = value
+		for _, button := range operationButtons {
+			if value {
+				button.Disable()
+			} else {
+				button.Enable()
+			}
+		}
+		for _, field := range passwordFields {
+			if value {
+				field.Disable()
+			} else {
+				field.Enable()
+			}
+		}
+	}
 
 	choose := widget.NewButtonWithIcon("Выбрать хранилище", theme.FolderOpenIcon(), func() {
+		if busy {
+			return
+		}
 		dialog.ShowFileOpen(func(reader fyne.URIReadCloser, err error) {
 			if err != nil {
 				status.SetText("Не удалось выбрать файл: " + err.Error())
@@ -35,22 +59,34 @@ func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObj
 		}, window)
 	})
 
-	run := func(message string, operation func(string) error, onSuccess func()) {
+	run := func(message string, operation func(string) error, onSuccess func(string)) {
+		if busy {
+			return
+		}
 		if collection == "" {
-			status.SetText("Сначала выберите файл хранилища")
+			status.SetText("Сначала выберите хранилище")
 			return
 		}
 		path := collection
+		operationID++
+		thisOperation := operationID
+		setBusy(true)
 		status.SetText(message)
+		release := library.beginCriticalOperationFor(path)
 		go func() {
 			err := operation(path)
+			release()
 			fyne.Do(func() {
+				if thisOperation != operationID {
+					return
+				}
+				setBusy(false)
 				if err != nil {
 					status.SetText("Операция не выполнена: " + err.Error())
 					return
 				}
 				if onSuccess != nil {
-					onSuccess()
+					onSuccess(path)
 				}
 				status.SetText("Операция успешно завершена")
 			})
@@ -65,17 +101,20 @@ func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObj
 		password, replacement := currentPassword.Text, newPassword.Text
 		run("Обновляю оболочку ключа…", func(path string) error {
 			return storage.ChangePassword(path, password, replacement)
-		}, func() {
+		}, func(path string) {
 			currentPassword.SetText(replacement)
 			newPassword.SetText("")
 			confirmPassword.SetText("")
+			library.refreshAfterSecurityChange(path, replacement)
 		})
 	})
 	rotateKey := widget.NewButtonWithIcon("Выполнить полную ротацию DEK", theme.ViewRefreshIcon(), func() {
 		password := currentPassword.Text
 		dialog.ShowConfirm("Полная ротация ключа данных", "Все активные файлы будут расшифрованы и зашифрованы заново. Операция может занять много времени.", func(confirmed bool) {
 			if confirmed {
-				run("Перешифровываю данные новым DEK…", func(path string) error { return storage.RotateDataKey(path, password) }, nil)
+				run("Перешифровываю данные новым DEK…", func(path string) error { return storage.RotateDataKey(path, password) }, func(path string) {
+					library.refreshAfterSecurityChange(path, password)
+				})
 			}
 		}, window)
 	})
@@ -83,14 +122,7 @@ func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObj
 		password := currentPassword.Text
 		run("Проверяю все активные файлы…", func(path string) error { return storage.Verify(path, password) }, nil)
 	})
-	compact := widget.NewButton("Уплотнить хранилище", func() {
-		password := currentPassword.Text
-		dialog.ShowConfirm("Уплотнить хранилище", "Будет создана компактная копия только с активными файлами.", func(confirmed bool) {
-			if confirmed {
-				run("Уплотняю хранилище…", func(path string) error { return storage.Compact(path, password) }, nil)
-			}
-		}, window)
-	})
+	operationButtons = append(operationButtons, choose, changePassword, rotateKey, verify)
 	status.TextStyle = fyne.TextStyle{Italic: true}
 	return container.NewVBox(
 		widget.NewLabelWithStyle("Безопасность и обслуживание", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
@@ -101,7 +133,7 @@ func newSecurityForm(window fyne.Window, storage SecurityStorage) fyne.CanvasObj
 		widget.NewLabel("Полная ротация создаёт новый DEK и перешифровывает активные файлы."),
 		newPassword, confirmPassword,
 		changePassword, rotateKey,
-		widget.NewSeparator(), verify, compact,
+		widget.NewSeparator(), verify,
 		status,
 	)
 }
